@@ -1266,20 +1266,79 @@ function ymCanonicalMangaUrl(rawUrl) {
   }
 }
 
-async function ymFetchHtml(url, referer = 'https://yamiko.me/') {
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-      'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
-      'Referer': referer,
-    },
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} при запросе ${url}`);
+// --- Общий ограничитель частоты HTML-запросов по домену + авто-пауза при HTTP 429 ---
+const hostRateState = new Map();
+
+function getHostMinIntervalMs(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  if (h.includes('yamiko')) return Math.max(900, Number(process.env.YAMIKO_HTML_DELAY_MS) || 1400);
+  if (h.includes('mangashi') || h.includes('mangahub')) return 550;
+  return 350;
+}
+
+async function acquireHostHtmlSlot(rawUrl) {
+  let host = 'default';
+  try { host = new URL(rawUrl).hostname.toLowerCase(); } catch (_) {}
+  const minInterval = getHostMinIntervalMs(host);
+  let state = hostRateState.get(host);
+  if (!state) {
+    state = { chain: Promise.resolve(), nextAllowedAt: 0 };
+    hostRateState.set(host, state);
   }
-  return res.text();
+  const waitPromise = state.chain.then(async () => {
+    const now = Date.now();
+    const waitMs = Math.max(0, state.nextAllowedAt - now);
+    if (waitMs > 0) await ymSleep(waitMs);
+    state.nextAllowedAt = Date.now() + minInterval;
+  });
+  state.chain = waitPromise.catch(() => {});
+  await waitPromise;
+  return host;
+}
+
+function noteHostRateLimit429(host, retryAfterHeader, attempt) {
+  const state = hostRateState.get(host);
+  let delayMs = [5000, 10000, 18000][Math.min(attempt, 2)] || 10000;
+  if (retryAfterHeader) {
+    const sec = Number(retryAfterHeader);
+    if (Number.isFinite(sec) && sec > 0) {
+      delayMs = Math.max(3000, Math.min(30000, Math.ceil(sec * 1000)));
+    }
+  }
+  if (state) {
+    state.nextAllowedAt = Math.max(state.nextAllowedAt, Date.now() + delayMs);
+  }
+  return delayMs;
+}
+
+async function ymFetchHtml(url, referer = 'https://yamiko.me/') {
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const host = await acquireHostHtmlSlot(url);
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+        'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
+        'Referer': referer,
+      },
+    });
+    if (res.status === 429 || res.status === 503) {
+      lastStatus = res.status;
+      const waitMs = noteHostRateLimit429(host, res.headers.get('retry-after'), attempt);
+      console.warn(`[RateLimit ${res.status}] ${host}: пауза ${Math.round(waitMs / 1000)}с (попытка ${attempt + 1}/3)`);
+      if (attempt < 3) {
+        await ymSleep(waitMs);
+        continue;
+      }
+    }
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} при запросе ${url}`);
+    }
+    return res.text();
+  }
+  throw new Error(`HTTP ${lastStatus || 429} при запросе ${url}`);
 }
 
 async function ymDiscoverMangaUrls(startUrl, maxCatalogPages = 1, maxMangas = 20) {
@@ -2343,6 +2402,10 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
 
     const runYamikoBotWorker = async (botSlot) => {
       const botNum = TG_ACTIVE_BOTS[botSlot]?.botIndex || (botSlot + 1);
+      // Разносим старт 3 ботов (0с, 3с, 6с), чтобы не бить в yamiko.me залпом с одного IP
+      if (botSlot > 0) {
+        await ymSleep(botSlot * 3000);
+      }
       while (true) {
         const currentIdx = nextMangaCursor++;
         if (currentIdx >= targetMangaUrls.length) break;
@@ -2627,44 +2690,63 @@ function mangaHubLooksLikeChapter(label, href) {
 }
 
 async function mangaHubFetchHtml(rawUrl, referer = '') {
-  let current = mangaHubSafeUrl(rawUrl);
-  if (!current) throw new Error('Источник не входит в список разрешённых доменов (mangashi.org, mangahub.ru, yamiko.me)');
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 18000);
-  try {
-    let response = null;
-    for (let redirect = 0; redirect <= 4; redirect++) {
-      const originRef = referer || `${new URL(current).origin}/`;
-      response = await fetch(current, {
-        signal: controller.signal,
-        redirect: 'manual',
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-          'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
-          'Referer': originRef,
-        },
-      });
-      if ([301, 302, 303, 307, 308].includes(response.status)) {
-        const location = response.headers.get('location');
-        const next = mangaHubSafeUrl(location, current);
-        if (!next) throw new Error('Перенаправление на посторонний домен заблокировано');
-        current = next;
-        continue;
+  const initialSafe = mangaHubSafeUrl(rawUrl);
+  if (!initialSafe) throw new Error('Источник не входит в список разрешённых доменов (mangashi.org, mangahub.ru, yamiko.me)');
+
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    let current = initialSafe;
+    const host = await acquireHostHtmlSlot(current);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      let response = null;
+      for (let redirect = 0; redirect <= 4; redirect++) {
+        const originRef = referer || `${new URL(current).origin}/`;
+        response = await fetch(current, {
+          signal: controller.signal,
+          redirect: 'manual',
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+            'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
+            'Referer': originRef,
+          },
+        });
+        if ([301, 302, 303, 307, 308].includes(response.status)) {
+          const location = response.headers.get('location');
+          const next = mangaHubSafeUrl(location, current);
+          if (!next) throw new Error('Перенаправление на посторонний домен заблокировано');
+          current = next;
+          continue;
+        }
+        break;
       }
-      break;
+
+      if (response && (response.status === 429 || response.status === 503)) {
+        lastStatus = response.status;
+        const waitMs = noteHostRateLimit429(host, response.headers.get('retry-after'), attempt);
+        console.warn(`[RateLimit ${response.status}] ${host}: пауза ${Math.round(waitMs / 1000)}с (попытка ${attempt + 1}/3)`);
+        if (attempt < 3) {
+          clearTimeout(timer);
+          await ymSleep(waitMs);
+          continue;
+        }
+      }
+
+      if (!response || !response.ok) throw new Error(`Источник ответил HTTP ${response ? response.status : 'ошибка'}`);
+      const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+      if (contentType && !contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
+        throw new Error('Источник не вернул HTML-страницу');
+      }
+      const html = await response.text();
+      if (html.length > 6 * 1024 * 1024) throw new Error('Страница слишком большая для сканирования');
+      return { html, url: current };
+    } finally {
+      clearTimeout(timer);
     }
-    if (!response || !response.ok) throw new Error(`Источник ответил HTTP ${response ? response.status : 'ошибка'}`);
-    const contentType = String(response.headers.get('content-type') || '').toLowerCase();
-    if (contentType && !contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
-      throw new Error('Источник не вернул HTML-страницу');
-    }
-    const html = await response.text();
-    if (html.length > 6 * 1024 * 1024) throw new Error('Страница слишком большая для сканирования');
-    return { html, url: current };
-  } finally {
-    clearTimeout(timer);
   }
+  throw new Error(`Источник ответил HTTP ${lastStatus || 429}`);
 }
 
 function mangaHubParseStatus(text) {
@@ -4043,6 +4125,16 @@ async function mangaHubWalkChapterChainToTarget(parsedManga, chaptersByNum, targ
 }
 
 async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, targetNum, prevChapterUrl, remoteTotalChapters = 0, mangaIdForCache = null) {
+  const verifiedUrlsInStep = new Set();
+  const verifyOnce = async (u) => {
+    const norm = ymStripQuery(String(u || '')).toLowerCase();
+    if (!norm || verifiedUrlsInStep.has(norm)) {
+      return { ok: false, skippedDuplicate: true };
+    }
+    verifiedUrlsInStep.add(norm);
+    return mangaHubVerifyChapterNumberFromPage(u, targetNum, parsedManga.cover);
+  };
+
   // 0. Если targetNum ещё нет в карте, пробуем подгрузить пагинацию (?page=N)
   if (!chaptersByNum.has(targetNum)) {
     await mangaHubFetchPaginatedChaptersForTarget(parsedManga, chaptersByNum, targetNum, remoteTotalChapters);
@@ -4056,7 +4148,7 @@ async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, tar
   // 1. Проверяем, есть ли уже нужный номер в собранном списке глав
   if (chaptersByNum.has(targetNum)) {
     const cand = chaptersByNum.get(targetNum);
-    const check = await mangaHubVerifyChapterNumberFromPage(cand.chapterUrl, targetNum, parsedManga.cover);
+    const check = await verifyOnce(cand.chapterUrl);
     if (check.ok) {
       return {
         ...cand,
@@ -4084,7 +4176,7 @@ async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, tar
       }
       if (chaptersByNum.has(targetNum)) {
         const cand = chaptersByNum.get(targetNum);
-        const check = await mangaHubVerifyChapterNumberFromPage(cand.chapterUrl, targetNum, parsedManga.cover);
+        const check = await verifyOnce(cand.chapterUrl);
         if (check.ok) {
           return {
             ...cand,
@@ -4150,7 +4242,7 @@ async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, tar
       });
 
       for (const cand of [...candidatesFromLinks, ...iconChapterLinks.slice(0, 12)]) {
-        const check = await mangaHubVerifyChapterNumberFromPage(cand.chapterUrl, targetNum, parsedManga.cover);
+        const check = await verifyOnce(cand.chapterUrl);
         if (check.ok) {
           const verified = {
             chapter: check.title || cand.chapter,
@@ -4174,7 +4266,7 @@ async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, tar
       }
       if (chaptersByNum.has(targetNum)) {
         const cand = chaptersByNum.get(targetNum);
-        const check = await mangaHubVerifyChapterNumberFromPage(cand.chapterUrl, targetNum, parsedManga.cover);
+        const check = await verifyOnce(cand.chapterUrl);
         if (check.ok) {
           return {
             ...cand,
@@ -4192,7 +4284,7 @@ async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, tar
   // 3. Пробуем прямой URL по шаблону /manga/<slug>/chapter/<targetNum> (только если prevChapterUrl имел номер targetNum - 1)
   const directUrl = mangaHubBuildSequentialChapterUrl(parsedManga.sourceUrl, prevChapterUrl, targetNum);
   if (directUrl) {
-    const check = await mangaHubVerifyChapterNumberFromPage(directUrl, targetNum, parsedManga.cover);
+    const check = await verifyOnce(directUrl);
     if (check.ok) {
       try {
         const testPages = await mangaHubExtractChapterPageImages(
