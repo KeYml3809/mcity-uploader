@@ -37,6 +37,22 @@ const SUPABASE_GATEWAY_KEY = String(
 
 // --- Проверка секретного ключа связи с Сервером 1 ---
 const WORKER_SECRET = String(process.env.WORKER_SECRET || '').trim();
+const REQUEST_TIMEOUT_MS = Math.max(250, Number(process.env.FETCH_TIMEOUT_MS || 1000) || 1000);
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error(`Таймаут запроса (${timeoutMs} мс)`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 app.get('/health', async (_req, res) => {
   try {
@@ -157,10 +173,10 @@ async function uploadBufferToTelegram(buffer, fileName, mimeType, options = {}) 
     const blob = new Blob([buffer], { type: uploadMime });
     form.append(fieldName, blob, safeUploadName);
 
-    const tgRes = await fetch(`https://api.telegram.org/bot${bot.token}/${endpoint}`, {
+    const tgRes = await fetchWithTimeout(`https://api.telegram.org/bot${bot.token}/${endpoint}`, {
       method: 'POST',
       body: form,
-    });
+    }, REQUEST_TIMEOUT_MS);
     const tgJson = await tgRes.json().catch(() => null);
     if (tgRes.ok && tgJson && tgJson.ok && tgJson.result) {
       const r = tgJson.result;
@@ -993,6 +1009,16 @@ app.get('/api/admin/vk-import/status', (_req, res) => {
 let isYamikoImportRunning = false;
 let yamikoImportLastRunAt = null;
 let yamikoImportLastSummary = null;
+let yamikoLiveBots = {};
+
+function updateYamikoBotState(botNum, patch) {
+  const key = `bot_${botNum}`;
+  yamikoLiveBots[key] = {
+    ...(yamikoLiveBots[key] || { botIndex: botNum, savedChapters: 0, errorsCount: 0 }),
+    ...patch,
+    updatedAt: new Date().toISOString(),
+  };
+}
 
 const ymSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const ymJitter = (baseMs) => ymSleep(baseMs + Math.floor(Math.random() * 450));
@@ -1315,7 +1341,7 @@ async function ymFetchHtml(url, referer = 'https://yamiko.me/') {
   let lastStatus = 0;
   for (let attempt = 0; attempt < 4; attempt++) {
     const host = await acquireHostHtmlSlot(url);
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -1323,7 +1349,7 @@ async function ymFetchHtml(url, referer = 'https://yamiko.me/') {
         'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
         'Referer': referer,
       },
-    });
+    }, REQUEST_TIMEOUT_MS);
     if (res.status === 429 || res.status === 503) {
       lastStatus = res.status;
       const waitMs = noteHostRateLimit429(host, res.headers.get('retry-after'), attempt);
@@ -1408,14 +1434,14 @@ async function ymMirrorImage(imageUrl, fileTag, referer = 'https://yamiko.me/', 
 
   const sendAsFile = Boolean(options && options.asDocument);
 
-  const res = await fetch(imageUrl, {
+  const res = await fetchWithTimeout(imageUrl, {
     headers: {
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
       'Referer': referer,
       'Accept': 'image/webp,image/png,image/jpeg,image/*,*/*',
     },
-  });
+  }, REQUEST_TIMEOUT_MS);
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} при скачивании картинки`);
   }
@@ -2329,6 +2355,7 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
 
   isYamikoImportRunning = true;
   yamikoImportLastRunAt = new Date().toISOString();
+  yamikoLiveBots = {};
 
   const limitMangas = Math.max(1, Math.min(50, Number(maxMangas) || 10));
   const limitCatalogPages = Math.max(1, Math.min(10, Number(maxCatalogPages) || 1));
@@ -2415,6 +2442,7 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
         }
 
         try {
+          updateYamikoBotState(botNum, { state: 'parsing_manga', mangaUrl, mangaTitle: '', currentChapter: null, lastError: null });
           console.log(`[Yamiko Bot #${botNum}] Старт манги: ${mangaUrl}`);
           const { manga, chapters: parsedChapters } = await ymParseMangaPage(mangaUrl);
           const combinedMap = new Map();
@@ -2484,6 +2512,7 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
             }
 
             await ymJitter(chapDelay);
+            updateYamikoBotState(botNum, { state: 'downloading_chapter', mangaTitle: mangaRow.title, currentChapter: expectedNum });
             try {
               const targetChap = await mangaHubFindNextSequentialChapter(parsedPseudoManga, ymChaptersByNum, expectedNum, prevChapUrl, highestFound, mangaId);
               if (!targetChap || !targetChap.chapterUrl) {
@@ -2531,6 +2560,12 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
               if (expectedNum > idx.maxSeq) idx.maxSeq = expectedNum;
 
               savedForManga += 1;
+              updateYamikoBotState(botNum, {
+                state: 'saved_chapter',
+                mangaTitle: mangaRow.title,
+                currentChapter: expectedNum,
+                savedChapters: ((yamikoLiveBots[`bot_${botNum}`]?.savedChapters || 0) + 1),
+              });
               console.log(`[Yamiko Bot #${botNum}] «${mangaRow.title}» — сохранена ${resolvedTitle} (${storedPages.length} стр.)`);
               const addedInfo = {
                 mangaId,
@@ -2543,14 +2578,30 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
               summary.addedChapters.push(addedInfo);
               summary.syncedChapters.push(addedInfo);
             } catch (chErr) {
-              summary.errors.push(`[Bot #${botNum}] «${mangaRow.title}» Глава ${expectedNum}: ${chErr.message || chErr}`);
+              const errMsg = chErr.message || String(chErr);
+              updateYamikoBotState(botNum, {
+                state: 'chapter_error',
+                mangaTitle: mangaRow.title,
+                currentChapter: expectedNum,
+                lastError: errMsg,
+                errorsCount: ((yamikoLiveBots[`bot_${botNum}`]?.errorsCount || 0) + 1),
+              });
+              summary.errors.push(`[Bot #${botNum}] «${mangaRow.title}» Глава ${expectedNum}: ${errMsg}`);
               break;
             }
           }
         } catch (mErr) {
-          summary.errors.push(`[Bot #${botNum}] URL ${mangaUrl}: ${mErr.message || mErr}`);
+          const errMsg = mErr.message || String(mErr);
+          updateYamikoBotState(botNum, {
+            state: 'manga_error',
+            mangaUrl,
+            lastError: errMsg,
+            errorsCount: ((yamikoLiveBots[`bot_${botNum}`]?.errorsCount || 0) + 1),
+          });
+          summary.errors.push(`[Bot #${botNum}] URL ${mangaUrl}: ${errMsg}`);
         }
       }
+      updateYamikoBotState(botNum, { state: 'idle' });
     };
 
     await Promise.all(Array.from({ length: workerCount }, (_, slot) => runYamikoBotWorker(slot)));
@@ -2593,7 +2644,9 @@ app.get('/api/admin/yamiko-import/status', (_req, res) => {
   return res.json({
     success: true,
     running: isYamikoImportRunning,
+    timeoutMs: REQUEST_TIMEOUT_MS,
     lastRunAt: yamikoImportLastRunAt,
+    liveBots: Object.values(yamikoLiveBots),
     lastSummary: yamikoImportLastSummary,
   });
 });
@@ -2698,7 +2751,7 @@ async function mangaHubFetchHtml(rawUrl, referer = '') {
     let current = initialSafe;
     const host = await acquireHostHtmlSlot(current);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20000);
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
       let response = null;
       for (let redirect = 0; redirect <= 4; redirect++) {
