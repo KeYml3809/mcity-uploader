@@ -1037,7 +1037,7 @@ function ymParseChapterNumber(text) {
   const raw = String(text || '').trim();
   if (!raw) return null;
   // Сначала всегда ищем явное "Глава N" / "Chapter N"
-  const m = raw.match(/(?:глав[аые]?|гл\.?|ch(?:apter)?|episode|эпизод)\s*[#№:._/-]?\s*(\d+(?:[.,]\d+)?)/i);
+  const m = raw.match(/(?:глав[аые]?|гл\.?|glava|ch(?:apter)?|episode|эпизод)\s*[#№:._/-]?\s*(\d+(?:[.,]\d+)?)/i);
   if (m) {
     const val = parseFloat(m[1].replace(',', '.'));
     return Number.isFinite(val) ? val : null;
@@ -1063,7 +1063,7 @@ function ymParseChapterNumber(text) {
 function ymParseExplicitChapterNumber(text) {
   const raw = String(text || '').trim();
   if (!raw) return null;
-  const m = raw.match(/(?:глав[аые]?|гл\.?|ch(?:apter)?|episode|эпизод)\s*[#№:._/-]?\s*(\d+(?:[.,]\d+)?)/i);
+  const m = raw.match(/(?:глав[аые]?|гл\.?|glava|ch(?:apter)?|episode|эпизод)\s*[#№:._/-]?\s*(\d+(?:[.,]\d+)?)/i);
   if (m) {
     const val = parseFloat(m[1].replace(',', '.'));
     return Number.isFinite(val) ? val : null;
@@ -1120,13 +1120,13 @@ function ymExtractChaptersFromEmbeddedJson(html, pageUrl) {
   const isYamikoUrl = /yamiko\.me/i.test(pageUrl);
 
   // 1. Прямые URL глав вида /manga/<slug>/chapter/<anything> или /read/<slug>/<anything>
-  const urlRe = /(?:https?:\/\/[^"'\s<>\\]+)?\/(?:(?:manga|title|comics|manhwa)\/[^"'\s<>\\/]+\/(?:chapter|chapters|read)|read\/[^"'\s<>\\/]+)\/[^"'\s<>\\?&#]+/gi;
+  const urlRe = /(?:https?:\/\/[^"'\s<>\\]+)?\/(?:(?:manga|title|comics|manhwa)\/[^"'\s<>\\/]+\/(?:(?:chapter|chapters|read)\/[^"'\s<>\\?&#]+|glava[-_][^"'\s<>\\?&#]+)|read\/[^"'\s<>\\/]+\/[^"'\s<>\\?&#]+)/gi;
   let um;
   while ((um = urlRe.exec(normalized)) !== null) {
     const rawHref = um[0];
     const abs = ymToAbsUrl(pageUrl, rawHref);
     if (!abs) continue;
-    if (mangaPathPrefix && /\/(?:manga|title|comics|manhwa)\//i.test(abs) && !abs.toLowerCase().startsWith(mangaPathPrefix.toLowerCase())) {
+    if (mangaPathPrefix && /\/(?:manga|title|comics|manhwa)\//i.test(abs) && !abs.toLowerCase().startsWith(mangaPathPrefix.toLowerCase() + '/')) {
       continue;
     }
     if (pageOrigin && !abs.startsWith(pageOrigin)) continue;
@@ -1172,21 +1172,34 @@ function ymExtractChaptersFromEmbeddedJson(html, pageUrl) {
     parseChapterObject(sm[1]);
   }
 
-  // Ищем массивы "chapters":[ ... ] (до 200КБ)
-  const chapArrRe = /"(?:chapters|chapterList|chapter_list)"\s*:\s*\[/gi;
+  // Ищем массивы "chapters":[ ... ] (до 300КБ, включая объекты с вложенными полями)
+  const chapArrRe = /"(?:chapters|chapterList|chapter_list|branches)"\s*:\s*\[/gi;
   let am;
   while ((am = chapArrRe.exec(normalized)) !== null) {
     const startIdx = am.index + am[0].length;
-    const slice = normalized.slice(startIdx, Math.min(normalized.length, startIdx + 180000));
-    const objRe = /\{[^{}]{8,420}\}/g;
-    let om;
+    const slice = normalized.slice(startIdx, Math.min(normalized.length, startIdx + 300000));
+    // Проходим по верхнеуровневым объектам массива с учётом вложенных фигурных скобок
+    let depth = 0;
+    let objStart = -1;
     let count = 0;
-    while ((om = objRe.exec(slice)) !== null && count < 1500) {
-      count++;
-      parseChapterObject(om[0]);
-      // Останавливаемся, если дошли до конца массива
-      const after = slice.slice(om.index + om[0].length, om.index + om[0].length + 4).trim();
-      if (after.startsWith(']')) break;
+    for (let i = 0; i < slice.length && count < 2000; i++) {
+      const ch = slice[i];
+      if (ch === '{') {
+        if (depth === 0) objStart = i;
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        if (depth === 0 && objStart !== -1) {
+          const chunk = slice.slice(objStart, i + 1);
+          if (chunk.length >= 8 && chunk.length <= 2500) {
+            parseChapterObject(chunk);
+          }
+          objStart = -1;
+          count++;
+        }
+      } else if (ch === ']' && depth === 0) {
+        break;
+      }
     }
   }
 
@@ -2557,10 +2570,38 @@ function mangaHubDetectSourceName(rawUrl, fallback = '') {
   }
 }
 
+function mangaHubGetMangaPathPrefix(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    const pm = u.pathname.match(/^(\/(?:manga|title|comics|manhwa)\/[^/]+)/i);
+    if (pm) return `${u.origin}${pm[1]}`.toLowerCase();
+  } catch (_) {}
+  return '';
+}
+
+function mangaHubIsSameMangaChapterUrl(candidateUrl, currentMangaOrChapterUrl) {
+  if (!candidateUrl || !currentMangaOrChapterUrl) return true;
+  const expectedPrefix = mangaHubGetMangaPathPrefix(currentMangaOrChapterUrl);
+  if (!expectedPrefix) return true;
+  try {
+    const cu = new URL(candidateUrl);
+    const cleanCand = `${cu.origin}${cu.pathname}`.replace(/\/+$/, '').toLowerCase();
+    // Ссылка на саму карточку манги (без сегмента главы после слага) не является главой
+    if (cleanCand === expectedPrefix) return false;
+    // Если ссылка ведёт в /manga/<другой-слаг> — это чужая манга из рекомендаций/обновлений!
+    if (/\/(?:manga|title|comics|manhwa)\//i.test(cu.pathname)) {
+      return cleanCand.startsWith(expectedPrefix + '/');
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 function mangaHubLooksLikeChapter(label, href) {
   const s = `${label || ''} ${href || ''}`.toLowerCase();
-  return /(?:глава|том|chapter|chap\.?|ch\.?|episode|эпизод)\s*[-№#:]?\s*\d+(?:[.,]\d+)?/i.test(s)
-    || /\/(?:chapter|chapters|ch|read|reader|episode)[\/_-]/i.test(href || '');
+  return /(?:глава|главы|гл\.?|glava|том|chapter|chap\.?|ch\.?|episode|эпизод)\s*[-№#:._/]?\s*\d+(?:[.,]\d+)?/i.test(s)
+    || /\/(?:chapter|chapters|ch|glava|read|reader|episode)[\/_-]/i.test(href || '');
 }
 
 async function mangaHubFetchHtml(rawUrl, referer = '') {
@@ -2687,14 +2728,15 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     const label = mangaHubNormalizeText($(el).text());
     const href = mangaHubSafeUrl($(el).attr('href'), pageUrl);
     if (!href || !mangaHubLooksLikeChapter(label, href)) return;
+    if (!mangaHubIsSameMangaChapterUrl(href, pageUrl)) return;
 
     const isFirstChapterBtn = /читать с (первой|1-?й) главы|начать чтение|^читать$/i.test(label);
     if (ymIsServiceChapterLinkText(label) && !isFirstChapterBtn) return;
 
-    const labelNumber = label.match(/(?:глава|гл\.?|chapter|chap\.?|ch\.?|episode|эпизод)[\s_\-/№#:]*(\d+(?:[.,]\d+)?)/i)
+    const labelNumber = label.match(/(?:глава|гл\.?|glava|chapter|chap\.?|ch\.?|episode|эпизод)[\s_\-/№#:]*(\d+(?:[.,]\d+)?)/i)
       || label.match(/(?:^|\s)(\d+(?:[.,]\d+)?)\s*(?:глава|гл\.?)(?:\s|$)/i);
-    const slugNumber = href.match(/(?:chapter|chapters|chap|ch|episode|read)[-_/](\d+(?:[.,]\d+)?)(?:[/?#-]|$)/i)
-      || href.match(/[?&](?:chapter|ch|episode|id)=(\d+(?:[.,]\d+)?)(?:&|$)/i);
+    const slugNumber = href.match(/(?:chapter|chapters|chap|ch|glava|episode|read)[-_/](\d+(?:[.,]\d+)?)(?:[/?#-]|$)/i)
+      || href.match(/[?&](?:chapter|ch|glava|episode|id)=(\d+(?:[.,]\d+)?)(?:&|$)/i);
     const isYamikoHost = /yamiko\.me/i.test(pageUrl);
     let chapterNumber = null;
     if (isFirstChapterBtn) {
@@ -2819,7 +2861,7 @@ async function mangaHubExpandChapterList(item, options = {}) {
   } catch (_) {}
 
   for (const listUrl of extraListUrls) {
-    if (byKey.has('n:1') && byKey.has('n:2')) break;
+    if (knownTotal > 0 && byKey.size >= knownTotal) break;
     try {
       const fetched = await mangaHubFetchHtml(listUrl, item.sourceUrl);
       const parsed = mangaHubExtractMangaFromPage(fetched.html, fetched.url, item.source);
@@ -2828,7 +2870,7 @@ async function mangaHubExpandChapterList(item, options = {}) {
   }
 
   for (const apiUrl of apiJsonUrls) {
-    if (byKey.has('n:1') && byKey.has('n:2')) break;
+    if (knownTotal > 0 && byKey.size >= knownTotal) break;
     try {
       const r = await fetch(apiUrl, {
         headers: {
@@ -3729,12 +3771,20 @@ function mangaHubBuildSequentialChapterUrl(sourceUrl, prevChapterUrl, targetNum)
   if (prevChapterUrl) {
     // Заменяем номер в URL ТОЛЬКО если в prevChapterUrl действительно стоял (targetNum - 1),
     // а не внутренний ID главы вроде /chapter/14923
-    const m = prevChapterUrl.match(/(\/(?:chapter|chapters|ch|read|episode)[\/_-])(\d+)([\/?#]|$)/i);
+    const m = prevChapterUrl.match(/(\/(?:(?:tom|vol)[_-]\d+[_-])?(?:chapter|chapters|ch|glava|read|episode)[\/_-])(\d+)([\/?#]|$)/i);
     if (m && Number(m[2]) === targetNum - 1) {
-      const replaced = prevChapterUrl.replace(/(\/(?:chapter|chapters|ch|read|episode)[\/_-])(\d+)([\/?#]|$)/i, `$1${targetNum}$3`);
+      const replaced = prevChapterUrl.replace(/(\/(?:(?:tom|vol)[_-]\d+[_-])?(?:chapter|chapters|ch|glava|read|episode)[\/_-])(\d+)([\/?#]|$)/i, `$1${targetNum}$3`);
       if (replaced !== prevChapterUrl && mangaHubSafeUrl(replaced)) {
         return replaced;
       }
+    }
+  }
+  // Для mangashi.org стандартный шаблон глав: /manga/<slug>/glava-<N>
+  if (sourceUrl && /mangashi\.org/i.test(sourceUrl)) {
+    const prefix = mangaHubGetMangaPathPrefix(sourceUrl);
+    if (prefix) {
+      const cand = `${prefix}/glava-${targetNum}`;
+      if (mangaHubSafeUrl(cand)) return cand;
     }
   }
   return null;
@@ -3868,7 +3918,7 @@ async function mangaHubWalkChapterChainToTarget(parsedManga, chaptersByNum, targ
     $('a[href]').each((_, el) => {
       const href = mangaHubSafeUrl($(el).attr('href'), pageUrl);
       if (!href || href === pageUrl) return;
-      if (mangaPrefix && /\/(?:manga|title|comics|manhwa)\//i.test(href) && !href.toLowerCase().startsWith(mangaPrefix.toLowerCase())) {
+      if (!mangaHubIsSameMangaChapterUrl(href, parsedManga.sourceUrl || pageUrl)) {
         return;
       }
       const label = mangaHubNormalizeText($(el).text());
@@ -4015,9 +4065,18 @@ async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, tar
         if (pm) prevMangaPrefix = `${pu.origin}${pm[1]}`;
       } catch (_) {}
 
+      const knownOtherUrls = new Set();
+      for (const [kNum, kCh] of chaptersByNum.entries()) {
+        if (kNum !== targetNum && kCh?.chapterUrl) {
+          knownOtherUrls.add(ymStripQuery(kCh.chapterUrl).toLowerCase());
+        }
+      }
+
       $('a[href]').each((_, el) => {
         const href = mangaHubSafeUrl($(el).attr('href'), prevPage.url);
         if (!href || href === prevPage.url || seenCandUrls.has(href)) return;
+        // Жёсткая защита: никогда не перепрыгиваем на чужую мангу из блока рекомендаций/обновлений!
+        if (!mangaHubIsSameMangaChapterUrl(href, parsedManga.sourceUrl || prevPage.url)) return;
         const label = mangaHubNormalizeText($(el).text());
         const rel = String($(el).attr('rel') || '').toLowerCase();
         const aria = String($(el).attr('aria-label') || $(el).attr('title') || '').toLowerCase();
@@ -4035,13 +4094,18 @@ async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, tar
             return;
           }
         }
-        if (/\/(?:chapter|chapters|read)\/[^/]+$/i.test(href) && (!prevMangaPrefix || href.toLowerCase().startsWith(prevMangaPrefix.toLowerCase()))) {
+        const normHrefNoQ = ymStripQuery(href).toLowerCase();
+        if (
+          !knownOtherUrls.has(normHrefNoQ) &&
+          /\/(?:(?:chapter|chapters|read)\/[^/]+|glava[-_][^/]+)$/i.test(href) &&
+          (!prevMangaPrefix || href.toLowerCase().startsWith(prevMangaPrefix.toLowerCase() + '/'))
+        ) {
           seenCandUrls.add(href);
           iconChapterLinks.push({ chapter: label || `Глава ${targetNum}`, chapterNumber: targetNum, chapterUrl: href });
         }
       });
 
-      for (const cand of [...candidatesFromLinks, ...iconChapterLinks.slice(0, 4)]) {
+      for (const cand of [...candidatesFromLinks, ...iconChapterLinks.slice(0, 12)]) {
         const check = await mangaHubVerifyChapterNumberFromPage(cand.chapterUrl, targetNum, parsedManga.cover);
         if (check.ok) {
           const verified = {
