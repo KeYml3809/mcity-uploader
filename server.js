@@ -212,11 +212,12 @@ async function resolveTelegramFilePath(botToken, botIndex, rawFileId) {
   return { ok: true, filePath: infoJson.result.file_path };
 }
 
-// Параллельная загрузка страниц главы пачками по числу активных ботов (до 4 одновременно!)
+// Загрузка страниц главы: либо через 1 выделенного бота (fixedBotSlot), либо пачками по свободным ботам
 async function mirrorPagesInParallel(rawPages, buildTagFn, refererUrl, options = {}) {
   const list = Array.isArray(rawPages) ? rawPages.filter(Boolean) : [];
   if (!list.length) return [];
-  const concurrency = Math.max(1, Math.min(4, TG_ACTIVE_BOTS.length || 1));
+  const hasFixedBot = options.fixedBotSlot != null && Number.isFinite(Number(options.fixedBotSlot));
+  const concurrency = hasFixedBot ? 1 : Math.max(1, Math.min(4, TG_ACTIVE_BOTS.length || 1));
   const stored = new Array(list.length).fill('');
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
   const isVk = Boolean(options.isVk);
@@ -227,7 +228,7 @@ async function mirrorPagesInParallel(rawPages, buildTagFn, refererUrl, options =
     for (let offset = 0; offset < concurrency && start + offset < list.length; offset++) {
       const idx = start + offset;
       const tag = buildTagFn(idx);
-      const botSlot = offset; // Каждая страница в пачке идёт через своего отдельного бота!
+      const botSlot = hasFixedBot ? Number(options.fixedBotSlot) : offset;
       const task = (async () => {
         const tgUrl = isVk
           ? await mirrorImageToTelegramForVk(list[idx], tag, { botSlot })
@@ -270,6 +271,7 @@ app.post('/api/upload-page', async (req, res) => {
       try {
         uploaded = await uploadBufferToTelegram(parsed.buffer, safeName, parsed.mimeType, {
           asDocument: shouldSendAsDocument,
+          botSlot: TG_ACTIVE_BOTS.length >= 2 ? TG_ACTIVE_BOTS.length - 1 : 0,
         });
       } catch (tgErr) {
         console.warn('POST /api/upload-page Telegram fallback:', tgErr.message || tgErr);
@@ -312,7 +314,9 @@ app.post('/api/upload-animation', async (req, res) => {
     let uploaded = null;
     if (TG_ACTIVE_BOTS.length > 0 && TG_STORAGE_CHAT_ID) {
       try {
-        uploaded = await uploadBufferToTelegram(parsed.buffer, safeName, parsed.mimeType);
+        uploaded = await uploadBufferToTelegram(parsed.buffer, safeName, parsed.mimeType, {
+          botSlot: TG_ACTIVE_BOTS.length >= 2 ? TG_ACTIVE_BOTS.length - 1 : 0,
+        });
       } catch (tgErr) {
         console.warn('POST /api/upload-animation Telegram fallback:', tgErr.message || tgErr);
       }
@@ -2058,7 +2062,7 @@ function ymIsBrokenOrExternalCover(coverVal) {
   return /^https?:\/\//i.test(s);
 }
 
-async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
+async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary, botSlot = null) {
   const { rows: allMangas } = await pool.query(
     'SELECT id, title, cover, author, description, tags, chapters_count FROM public.mangas'
   );
@@ -2088,7 +2092,7 @@ async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
         parsedManga.coverRaw,
         `${targetId}_cover`,
         parsedManga.sourceUrl,
-        { asDocument: false }
+        { asDocument: false, botSlot }
       );
       if (mirrored) {
         resolvedCoverUrl = mirrored;
@@ -2328,147 +2332,165 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
 
     summary.discoveredMangaUrls = targetMangaUrls;
 
-    for (let mIdx = 0; mIdx < targetMangaUrls.length; mIdx++) {
-      const mangaUrl = targetMangaUrls[mIdx];
-      if (mIdx > 0) {
-        await ymJitter(mDelay);
-      }
+    // 1 манга на 1 бота одновременно (максимум 3 бота из 4, чтобы 4-й бот всегда оставался свободным!)
+    const maxYamikoBots = TG_ACTIVE_BOTS.length >= 2
+      ? Math.min(3, TG_ACTIVE_BOTS.length - 1)
+      : 1;
+    const workerCount = Math.min(maxYamikoBots, Math.max(1, targetMangaUrls.length));
+    let nextMangaCursor = 0;
 
-      try {
-        const { manga, chapters: parsedChapters } = await ymParseMangaPage(mangaUrl);
-        const combinedMap = new Map();
-        for (const c of parsedChapters) {
-          const k = c.num !== null && Number.isFinite(c.num) ? `num:${c.num}` : ymStripQuery(c.url);
-          if (!combinedMap.has(k)) combinedMap.set(k, c);
+    console.log(`[Yamiko Auto-Import] Запуск: тайтлов=${targetMangaUrls.length}, параллельных ботов=${workerCount} (слоты #1..#${workerCount}, свободный бот=#${TG_ACTIVE_BOTS.length >= 2 ? TG_ACTIVE_BOTS.length : 1})`);
+
+    const runYamikoBotWorker = async (botSlot) => {
+      const botNum = TG_ACTIVE_BOTS[botSlot]?.botIndex || (botSlot + 1);
+      while (true) {
+        const currentIdx = nextMangaCursor++;
+        if (currentIdx >= targetMangaUrls.length) break;
+        const mangaUrl = targetMangaUrls[currentIdx];
+        if (currentIdx >= workerCount) {
+          await ymJitter(mDelay);
         }
-        const explicitChapUrls = forcedChapterByMangaUrl.get(ymCanonicalMangaUrl(mangaUrl)) || [];
-        for (const exUrl of explicitChapUrls) {
-          const num = ymParseChapterNumber(exUrl);
-          const k = num !== null && Number.isFinite(num) ? `num:${num}` : ymStripQuery(exUrl);
-          if (!combinedMap.has(k)) {
-            combinedMap.set(k, {
-              url: exUrl,
-              num,
-              normTitle: num !== null ? `глава ${num}` : ymNormalizeChapterTitleKey(exUrl),
-              title: num !== null ? `Глава ${num}` : 'Глава',
-            });
+
+        try {
+          console.log(`[Yamiko Bot #${botNum}] Старт манги: ${mangaUrl}`);
+          const { manga, chapters: parsedChapters } = await ymParseMangaPage(mangaUrl);
+          const combinedMap = new Map();
+          for (const c of parsedChapters) {
+            const k = c.num !== null && Number.isFinite(c.num) ? `num:${c.num}` : ymStripQuery(c.url);
+            if (!combinedMap.has(k)) combinedMap.set(k, c);
           }
-        }
-        const chapters = Array.from(combinedMap.values())
-          .map((c, idx) => ({ ...c, _idx: idx }))
-          .sort((a, b) => {
-            if (a.num !== null && b.num !== null && a.num !== b.num) return a.num - b.num;
-            if (a.num !== null && b.num === null) return -1;
-            if (a.num === null && b.num !== null) return 1;
-            return a._idx - b._idx;
-          })
-          .map(({ _idx, ...rest }) => rest);
-        const { mangaId, mangaRow } = await ymResolveCanonicalManga(manga, chapters.length, summary);
-
-        if (processedMangaIdsInRun.has(mangaId)) {
-          summary.skippedDuplicateMangas += 1;
-          continue;
-        }
-        processedMangaIdsInRun.add(mangaId);
-
-        const idx = await ymLoadExistingChapterIndexes(mangaId);
-        let savedForManga = 0;
-
-        // Строим карту глав по целому номеру и идём СТРОГО по порядку 1 -> 2 -> 3...
-        const ymChaptersByNum = new Map();
-        for (const ch of chapters) {
-          if (ch && ch.num != null && Number.isFinite(Number(ch.num))) {
-            const n = Math.floor(Number(ch.num));
-            if (n >= 1 && !ymChaptersByNum.has(n)) {
-              ymChaptersByNum.set(n, { chapter: ch.title || `Глава ${n}`, chapterNumber: n, chapterUrl: ch.url });
+          const explicitChapUrls = forcedChapterByMangaUrl.get(ymCanonicalMangaUrl(mangaUrl)) || [];
+          for (const exUrl of explicitChapUrls) {
+            const num = ymParseChapterNumber(exUrl);
+            const k = num !== null && Number.isFinite(num) ? `num:${num}` : ymStripQuery(exUrl);
+            if (!combinedMap.has(k)) {
+              combinedMap.set(k, {
+                url: exUrl,
+                num,
+                normTitle: num !== null ? `глава ${num}` : ymNormalizeChapterTitleKey(exUrl),
+                title: num !== null ? `Глава ${num}` : 'Глава',
+              });
             }
           }
-        }
-        const parsedPseudoManga = {
-          sourceUrl: mangaUrl,
-          source: 'Yamiko',
-          cover: manga.coverRaw || '',
-        };
-        const maxExpected = Math.max(
-          idx.maxSeq + limitChapters,
-          Array.from(ymChaptersByNum.keys()).reduce((m, n) => Math.max(m, n), 0),
-          1
-        );
-        let prevChapUrl = ymChaptersByNum.get(1)?.chapterUrl || null;
+          const chapters = Array.from(combinedMap.values())
+            .map((c, idx) => ({ ...c, _idx: idx }))
+            .sort((a, b) => {
+              if (a.num !== null && b.num !== null && a.num !== b.num) return a.num - b.num;
+              if (a.num !== null && b.num === null) return -1;
+              if (a.num === null && b.num !== null) return 1;
+              return a._idx - b._idx;
+            })
+            .map(({ _idx, ...rest }) => rest);
 
-        for (let expectedNum = 1; expectedNum <= maxExpected && savedForManga < limitChapters; expectedNum++) {
-          const existingChap = idx.existingChapterPagesMap.get(`num:${expectedNum}`) || null;
-          if (existingChap && existingChap.pagesCount > 0) {
-            summary.skippedDuplicateChapters += 1;
-            const knownRef = ymChaptersByNum.get(expectedNum);
-            prevChapUrl = knownRef?.chapterUrl || mangaHubBuildSequentialChapterUrl(mangaUrl, prevChapUrl, expectedNum) || prevChapUrl;
+          const { mangaId, mangaRow } = await ymResolveCanonicalManga(manga, chapters.length, summary, botSlot);
+
+          if (processedMangaIdsInRun.has(mangaId)) {
+            summary.skippedDuplicateMangas += 1;
             continue;
           }
+          processedMangaIdsInRun.add(mangaId);
 
-          await ymJitter(chapDelay);
-          try {
-            const targetChap = await mangaHubFindNextSequentialChapter(parsedPseudoManga, ymChaptersByNum, expectedNum, prevChapUrl);
-            if (!targetChap || !targetChap.chapterUrl) {
-              // Жёсткая остановка: следующей по порядку главы нет — НЕ перепрыгиваем на 311-ю!
-              summary.errors.push(`«${mangaRow.title}»: остановлено на главе ${expectedNum} (пропуск глав заблокирован)`);
-              break;
+          const idx = await ymLoadExistingChapterIndexes(mangaId);
+          let savedForManga = 0;
+
+          const ymChaptersByNum = new Map();
+          for (const ch of chapters) {
+            if (ch && ch.num != null && Number.isFinite(Number(ch.num))) {
+              const n = Math.floor(Number(ch.num));
+              if (n >= 1 && !ymChaptersByNum.has(n)) {
+                ymChaptersByNum.set(n, { chapter: ch.title || `Глава ${n}`, chapterNumber: n, chapterUrl: ch.url });
+              }
             }
-            prevChapUrl = targetChap.chapterUrl;
-            const resolvedTitle = targetChap.chapter || `Глава ${expectedNum}`;
-            if (!mcityIsRussianChapter({ title: resolvedTitle })) {
+          }
+          const parsedPseudoManga = {
+            sourceUrl: mangaUrl,
+            source: 'Yamiko',
+            cover: manga.coverRaw || '',
+          };
+          const highestFound = Array.from(ymChaptersByNum.keys()).reduce((m, n) => Math.max(m, n), 0);
+          const maxExpected = Math.max(highestFound, idx.maxSeq + limitChapters, 1);
+          let prevChapUrl = ymChaptersByNum.get(1)?.chapterUrl || null;
+
+          for (let expectedNum = 1; expectedNum <= maxExpected && savedForManga < limitChapters; expectedNum++) {
+            const existingChap = idx.existingChapterPagesMap.get(`num:${expectedNum}`) || null;
+            if (existingChap && existingChap.pagesCount > 2) {
               summary.skippedDuplicateChapters += 1;
+              const knownRef = ymChaptersByNum.get(expectedNum);
+              prevChapUrl = knownRef?.chapterUrl || mangaHubBuildSequentialChapterUrl(mangaUrl, prevChapUrl, expectedNum) || prevChapUrl;
               continue;
             }
 
-            const rawPages = Array.isArray(targetChap._prefetchedPages) && targetChap._prefetchedPages.length > 0
-              ? targetChap._prefetchedPages
-              : await ymParseChapterImages(targetChap.chapterUrl, manga.coverRaw);
-            if (!rawPages.length) {
-              summary.errors.push(`Глава «${resolvedTitle}»: страницы не найдены`);
+            await ymJitter(chapDelay);
+            try {
+              const targetChap = await mangaHubFindNextSequentialChapter(parsedPseudoManga, ymChaptersByNum, expectedNum, prevChapUrl, highestFound, mangaId);
+              if (!targetChap || !targetChap.chapterUrl) {
+                if (expectedNum <= highestFound) {
+                  summary.errors.push(`[Bot #${botNum}] «${mangaRow.title}»: остановлено на главе ${expectedNum}`);
+                }
+                break;
+              }
+              prevChapUrl = targetChap.chapterUrl;
+              const resolvedTitle = mangaHubCleanChapterTitle(targetChap.chapter || `Глава ${expectedNum}`, expectedNum);
+              if (!mcityIsRussianChapter({ title: resolvedTitle })) {
+                summary.skippedDuplicateChapters += 1;
+                continue;
+              }
+
+              const rawPages = Array.isArray(targetChap._prefetchedPages) && targetChap._prefetchedPages.length > 0
+                ? targetChap._prefetchedPages
+                : await ymParseChapterImages(targetChap.chapterUrl, manga.coverRaw);
+              if (!rawPages.length) {
+                summary.errors.push(`[Bot #${botNum}] «${mangaRow.title}» ${resolvedTitle}: страницы не найдены`);
+                break;
+              }
+
+              // Все страницы этой манги грузятся СТРОГО через своего выделенного бота (botSlot)
+              const storedPages = await mirrorPagesInParallel(
+                rawPages,
+                (p) => `${mangaId}_ch${expectedNum}_p${p + 1}`,
+                targetChap.chapterUrl,
+                { fixedBotSlot: botSlot, pauseMs: Math.min(260, pgDelay) }
+              );
+
+              if (!storedPages.length) {
+                summary.errors.push(`[Bot #${botNum}] «${mangaRow.title}» ${resolvedTitle}: не удалось сохранить страницы`);
+                break;
+              }
+
+              await ymSaveAndSyncChapter(mangaId, mangaRow.title, expectedNum, resolvedTitle, storedPages);
+              idx.existingNumbers.add(expectedNum);
+              idx.existingChapterPagesMap.set(`num:${expectedNum}`, {
+                chapterNumber: expectedNum,
+                title: resolvedTitle,
+                pages: storedPages,
+                pagesCount: storedPages.length,
+              });
+              if (expectedNum > idx.maxSeq) idx.maxSeq = expectedNum;
+
+              savedForManga += 1;
+              console.log(`[Yamiko Bot #${botNum}] «${mangaRow.title}» — сохранена ${resolvedTitle} (${storedPages.length} стр.)`);
+              const addedInfo = {
+                mangaId,
+                mangaTitle: mangaRow.title,
+                chapterNumber: expectedNum,
+                chapterTitle: resolvedTitle,
+                pagesCount: storedPages.length,
+                botIndex: botNum,
+              };
+              summary.addedChapters.push(addedInfo);
+              summary.syncedChapters.push(addedInfo);
+            } catch (chErr) {
+              summary.errors.push(`[Bot #${botNum}] «${mangaRow.title}» Глава ${expectedNum}: ${chErr.message || chErr}`);
               break;
             }
-
-            const storedPages = await mirrorPagesInParallel(
-              rawPages,
-              (p) => `${mangaId}_ch${expectedNum}_p${p + 1}`,
-              targetChap.chapterUrl,
-              { pauseMs: Math.min(250, pgDelay) }
-            );
-
-            if (!storedPages.length) {
-              summary.errors.push(`Глава «${resolvedTitle}»: не удалось сохранить страницы`);
-              break;
-            }
-
-            await ymSaveAndSyncChapter(mangaId, mangaRow.title, expectedNum, resolvedTitle, storedPages);
-            idx.existingNumbers.add(expectedNum);
-            idx.existingChapterPagesMap.set(`num:${expectedNum}`, {
-              chapterNumber: expectedNum,
-              title: resolvedTitle,
-              pages: storedPages,
-              pagesCount: storedPages.length,
-            });
-            if (expectedNum > idx.maxSeq) idx.maxSeq = expectedNum;
-
-            savedForManga += 1;
-            const addedInfo = {
-              mangaId,
-              mangaTitle: mangaRow.title,
-              chapterNumber: expectedNum,
-              chapterTitle: resolvedTitle,
-              pagesCount: storedPages.length,
-            };
-            summary.addedChapters.push(addedInfo);
-            summary.syncedChapters.push(addedInfo);
-          } catch (chErr) {
-            summary.errors.push(`Глава ${expectedNum}: ${chErr.message || chErr}`);
-            break;
           }
+        } catch (mErr) {
+          summary.errors.push(`[Bot #${botNum}] URL ${mangaUrl}: ${mErr.message || mErr}`);
         }
-      } catch (mErr) {
-        summary.errors.push(`URL ${mangaUrl}: ${mErr.message || mErr}`);
       }
-    }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, (_, slot) => runYamikoBotWorker(slot)));
   } catch (err) {
     summary.error = err.message || String(err);
     throw err;
@@ -2775,15 +2797,37 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     return a.chapterNumber - b.chapterNumber;
   });
 
-  const totalMatch = metaText.match(/(?:общее количество глав|глав)\s*[:\-–—]?\s*(\d{1,5})/i)
-    || metaText.match(/(\d{1,5})\s*(?:глав(?:а|ы)?|chapters?)/i);
   const highestChapter = chapters.reduce((max, ch) => ch.chapterNumber == null ? max : Math.max(max, ch.chapterNumber), 0);
-  const totalChapters = Math.max(
-    chapters.length,
-    embedded.totalChapters || 0,
-    totalMatch ? Number(totalMatch[1]) : 0,
-    highestChapter > 0 ? Math.ceil(highestChapter) : 0
-  );
+  const realChaptersCount = Math.max(chapters.length, highestChapter > 0 ? Math.ceil(highestChapter) : 0);
+
+  // Точный счётчик глав из <title> / og:title (например на Yamiko: «5 глав | Ямико»)
+  const pageTitleText = mangaHubNormalizeText($('title').first().text() || $('meta[property="og:title"]').attr('content') || '');
+  const titleChapMatch = pageTitleText.match(/(?:^|[,\s—–|-])(\d{1,5})\s*глав(?:а|ы)?(?:\s|[|,—–-]|$)/i);
+  const titleChaptersCount = titleChapMatch ? Number(titleChapMatch[1]) : 0;
+
+  // Проверяем, есть ли на странице пагинация списка глав
+  let hasChapterPagination = false;
+  $('a[href]').each((_, el) => {
+    const h = String($(el).attr('href') || '');
+    if (/(?:[?&]page=\d+|\/page\/\d+)/i.test(h)) hasChapterPagination = true;
+  });
+
+  // Из metaText берём ТОЛЬКО явную метку «Общее количество глав: N» (не цепляем просмотры 3862, рейтинг 18+ и соседние карточки 123)
+  const strictMetaMatch = metaText.match(/(?:общее количество глав|всего глав|количество глав)\s*[:\-–—]?\s*(\d{1,5})/i);
+  const strictMetaCount = strictMetaMatch ? Number(strictMetaMatch[1]) : 0;
+
+  let totalChapters = realChaptersCount;
+  if (titleChaptersCount > 0 && titleChaptersCount <= 5000) {
+    totalChapters = Math.max(realChaptersCount, titleChaptersCount);
+  } else if (realChaptersCount > 0 && realChaptersCount < 25 && !hasChapterPagination) {
+    // Все главы манги уже выведены на странице (пагинации нет) — доверяем реальному списку!
+    totalChapters = realChaptersCount;
+  } else {
+    const extraCount = strictMetaCount > 0
+      ? strictMetaCount
+      : (embedded.totalChapters > 0 && embedded.totalChapters <= 5000 ? embedded.totalChapters : 0);
+    totalChapters = Math.max(realChaptersCount, extraCount);
+  }
 
   return {
     title,
@@ -3726,7 +3770,7 @@ async function mangaHubEnqueueDownloadJob(item, options = {}) {
          source_url = EXCLUDED.source_url,
          cover = COALESCE(NULLIF(EXCLUDED.cover, ''), public.manga_hub_tracked.cover),
          manga_status = EXCLUDED.manga_status,
-         known_chapters = CASE WHEN public.manga_hub_tracked.known_chapters > 5000 THEN EXCLUDED.known_chapters ELSE GREATEST(public.manga_hub_tracked.known_chapters, EXCLUDED.known_chapters) END,
+         known_chapters = CASE WHEN EXCLUDED.known_chapters > 0 THEN EXCLUDED.known_chapters ELSE public.manga_hub_tracked.known_chapters END,
          updated_at = NOW()`,
       [createdManga.id, createdManga.title, sourceName, sourceUrl, createdManga.cover || '', mangaStatus, totalChapters, autoSync]
     ).catch(() => {});
@@ -4233,7 +4277,7 @@ async function mangaHubRunSingleDownloadJob(job) {
          source_url = EXCLUDED.source_url,
          cover = COALESCE(NULLIF(EXCLUDED.cover, ''), public.manga_hub_tracked.cover),
          manga_status = EXCLUDED.manga_status,
-         known_chapters = CASE WHEN public.manga_hub_tracked.known_chapters > 5000 THEN EXCLUDED.known_chapters ELSE GREATEST(public.manga_hub_tracked.known_chapters, EXCLUDED.known_chapters) END,
+         known_chapters = CASE WHEN EXCLUDED.known_chapters > 0 THEN EXCLUDED.known_chapters ELSE public.manga_hub_tracked.known_chapters END,
          last_synced_at = NOW(),
          last_error = NULL,
          updated_at = NOW()`,
@@ -4453,7 +4497,7 @@ async function mangaHubRunSingleDownloadJob(job) {
       }
       await pool.query(
         `UPDATE public.manga_hub_tracked
-         SET known_chapters = CASE WHEN known_chapters > 5000 THEN $2 ELSE GREATEST(known_chapters, $2) END,
+         SET known_chapters = CASE WHEN $2 > 0 THEN $2 ELSE known_chapters END,
              manga_status = $4,
              auto_sync = CASE WHEN $5::boolean THEN FALSE ELSE auto_sync END,
              last_synced_at = NOW(), last_error = $3, updated_at = NOW()
@@ -4633,7 +4677,7 @@ async function mangaHubAutoSyncTrackedMangas() {
           skippedCompleted++;
           await pool.query(
             `UPDATE public.manga_hub_tracked
-             SET known_chapters = CASE WHEN known_chapters > 5000 THEN $2 ELSE GREATEST(known_chapters, $2) END,
+             SET known_chapters = CASE WHEN $2 > 0 THEN $2 ELSE known_chapters END,
                  manga_status = 'Завершён', auto_sync = FALSE,
                  last_synced_at = NOW(), last_error = NULL, updated_at = NOW()
              WHERE manga_id = $1`,
@@ -4662,7 +4706,7 @@ async function mangaHubAutoSyncTrackedMangas() {
 
         await pool.query(
           `UPDATE public.manga_hub_tracked
-           SET known_chapters = CASE WHEN known_chapters > 5000 THEN $2 ELSE GREATEST(known_chapters, $2) END, manga_status = $3,
+           SET known_chapters = CASE WHEN $2 > 0 THEN $2 ELSE known_chapters END, manga_status = $3,
                last_synced_at = NOW(), last_error = NULL, updated_at = NOW()
            WHERE manga_id = $1`,
           [row.manga_id, remoteCount, remoteStatus]
@@ -6952,23 +6996,36 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ error: 'Internal server error' });
 });
 
-// --- Автозапуск импорта yamiko.me при старте сервера ---
+// --- Автозапуск и периодический импорт yamiko.me (1 манга на 1 бота, макс. 3 бота, 4-й бот свободен) ---
 const yamikoAutoImportFlag = String(process.env.YAMIKO_AUTO_IMPORT ?? 'false').trim().toLowerCase();
-if (yamikoAutoImportFlag !== 'false' && yamikoAutoImportFlag !== '0') {
-  const autoStartUrl = String(process.env.YAMIKO_START_URL || 'https://yamiko.me').trim();
-  const autoMaxMangas = Math.max(1, Math.min(25, Number(process.env.YAMIKO_MAX_MANGAS || 3) || 3));
-  const autoMaxChapters = Math.max(1, Math.min(50, Number(process.env.YAMIKO_MAX_CHAPTERS || 3) || 3));
-  const autoMaxCatalogPages = Math.max(1, Math.min(5, Number(process.env.YAMIKO_MAX_CATALOG_PAGES || 1) || 1));
-  setTimeout(() => {
+if (yamikoAutoImportFlag === 'true' || yamikoAutoImportFlag === '1' || yamikoAutoImportFlag === 'yes') {
+  const autoStartUrl = String(process.env.YAMIKO_START_URL || 'https://yamiko.me/catalog').trim();
+  const autoMaxMangas = Math.max(1, Math.min(50, Number(process.env.YAMIKO_MAX_MANGAS || 9) || 9));
+  const autoMaxChapters = Math.max(1, Math.min(100, Number(process.env.YAMIKO_MAX_CHAPTERS || 15) || 15));
+  const autoMaxCatalogPages = Math.max(1, Math.min(10, Number(process.env.YAMIKO_MAX_CATALOG_PAGES || 2) || 2));
+  const autoIntervalMin = Math.max(15, Math.min(1440, Number(process.env.YAMIKO_AUTO_INTERVAL_MINUTES || 180) || 180));
+
+  const triggerYamikoAutoCycle = () => {
     runYamikoImport({
       urls: [autoStartUrl],
       maxMangas: autoMaxMangas,
       maxCatalogPages: autoMaxCatalogPages,
       maxChapters: autoMaxChapters,
+    }).then((rep) => {
+      if (rep && !rep.skipped) {
+        console.log(`[Yamiko Auto-Import Done] Новых глав: ${rep.addedChapters?.length || 0}, пропущено: ${rep.skippedDuplicateChapters || 0}, ошибок: ${rep.errors?.length || 0}`);
+      }
     }).catch((err) => {
-      console.error('[Yamiko Auto-Import on start]:', err && err.message ? err.message : err);
+      console.error('[Yamiko Auto-Import]:', err && err.message ? err.message : err);
     });
-  }, 3500);
+  };
+
+  console.log(`[Yamiko Auto-Import] АКТИВЕН | URL: ${autoStartUrl} | maxMangas=${autoMaxMangas}, maxChapters=${autoMaxChapters}, интервал=${autoIntervalMin} мин.`);
+  setTimeout(() => {
+    triggerYamikoAutoCycle();
+    const ymTimer = setInterval(triggerYamikoAutoCycle, autoIntervalMin * 60_000);
+    if (typeof ymTimer.unref === 'function') ymTimer.unref();
+  }, 5000);
 }
 
 app.listen(PORT, () => {
