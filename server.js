@@ -37,7 +37,7 @@ const SUPABASE_GATEWAY_KEY = String(
 
 // --- Проверка секретного ключа связи с Сервером 1 ---
 const WORKER_SECRET = String(process.env.WORKER_SECRET || '').trim();
-const REQUEST_TIMEOUT_MS = Math.max(250, Number(process.env.FETCH_TIMEOUT_MS || 1000) || 1000);
+const REQUEST_TIMEOUT_MS = Math.max(1000, Number(process.env.FETCH_TIMEOUT_MS || 15000) || 15000);
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
   const controller = new AbortController();
@@ -62,6 +62,9 @@ app.get('/health', async (_req, res) => {
       role: 'uploader-worker',
       botsCount: TG_ACTIVE_BOTS.length,
       activeBots: TG_ACTIVE_BOTS.map((b) => b.botIndex),
+      unavailableBots: Array.from(tgUnavailableBots.entries())
+        .filter(([, info]) => info.retryAt > Date.now())
+        .map(([botIndex, info]) => ({ botIndex, reason: info.reason })),
       workerActive: typeof mangaHubDownloadWorkerActive !== 'undefined' ? mangaHubDownloadWorkerActive : false,
       activeJobs: typeof mangaHubActiveJobIds !== 'undefined' ? mangaHubActiveJobIds.size : 0,
     });
@@ -101,6 +104,39 @@ const tgMediaDir = path.join(uploadsRoot, 'tg-media');
 fs.mkdirSync(tgMediaDir, { recursive: true });
 
 let tgBotRoundRobinCursor = 0;
+const tgUnavailableBots = new Map(); // botIndex -> { reason, disabledAt, retryAt }
+const TG_BOT_UNAVAILABLE_TTL_MS = 10 * 60 * 1000; // 10 мин до повторной проверки недоступного бота
+let tgChatCooldownUntil = 0; // Общая пауза для чата при 429 Too Many Requests
+
+const tgSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function isTelegramBotAvailable(botIndex) {
+  const info = tgUnavailableBots.get(botIndex);
+  if (!info) return true;
+  if (Date.now() >= info.retryAt) {
+    tgUnavailableBots.delete(botIndex);
+    return true;
+  }
+  return false;
+}
+
+function markTelegramBotUnavailable(botIndex, reason) {
+  const prev = tgUnavailableBots.get(botIndex);
+  const now = Date.now();
+  tgUnavailableBots.set(botIndex, {
+    reason: String(reason || 'chat not found'),
+    disabledAt: new Date(now).toISOString(),
+    retryAt: now + TG_BOT_UNAVAILABLE_TTL_MS,
+  });
+  if (!prev || now >= prev.retryAt) {
+    console.warn(`[TG Pool] Бот #${botIndex} временно отключён на 10 мин (${reason}) — загрузка переключена на рабочие боты.`);
+  }
+}
+
+function getAvailableTelegramBots() {
+  const healthy = TG_ACTIVE_BOTS.filter((b) => isTelegramBotAvailable(b.botIndex));
+  return healthy.length > 0 ? healthy : TG_ACTIVE_BOTS;
+}
 
 function getTelegramBotTokenByIndex(botIndex) {
   const idx = Math.max(1, Math.min(TG_BOT_TOKENS.length, Number(botIndex) || 1));
@@ -108,12 +144,17 @@ function getTelegramBotTokenByIndex(botIndex) {
 }
 
 function pickTelegramBot(preferredSlot = null) {
-  if (TG_ACTIVE_BOTS.length === 0) return null;
+  const pool = getAvailableTelegramBots();
+  if (pool.length === 0) return null;
   if (preferredSlot != null && Number.isFinite(Number(preferredSlot))) {
-    const slot = ((Math.floor(Number(preferredSlot)) % TG_ACTIVE_BOTS.length) + TG_ACTIVE_BOTS.length) % TG_ACTIVE_BOTS.length;
-    return TG_ACTIVE_BOTS[slot];
+    const rawSlot = ((Math.floor(Number(preferredSlot)) % TG_ACTIVE_BOTS.length) + TG_ACTIVE_BOTS.length) % TG_ACTIVE_BOTS.length;
+    const preferred = TG_ACTIVE_BOTS[rawSlot];
+    if (preferred && isTelegramBotAvailable(preferred.botIndex)) {
+      return preferred;
+    }
+    return pool[rawSlot % pool.length];
   }
-  const picked = TG_ACTIVE_BOTS[tgBotRoundRobinCursor % TG_ACTIVE_BOTS.length];
+  const picked = pool[tgBotRoundRobinCursor % pool.length];
   tgBotRoundRobinCursor = (tgBotRoundRobinCursor + 1) % 1000000;
   return picked;
 }
@@ -141,6 +182,25 @@ function parseBase64Payload(rawInput) {
   };
 }
 
+function parseTelegramRetryAfterSec(tgJson, desc = '') {
+  const fromParam = Number(tgJson?.parameters?.retry_after);
+  if (Number.isFinite(fromParam) && fromParam > 0) {
+    return Math.min(60, Math.max(1, Math.ceil(fromParam)));
+  }
+  const m = String(desc || '').match(/retry\s+after\s+(\d+)/i);
+  if (m) {
+    const parsed = Number(m[1]);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.min(60, Math.max(1, Math.ceil(parsed)));
+    }
+  }
+  return 3;
+}
+
+function isTelegramBotAccessError(status, desc = '') {
+  return status === 401 || status === 403 || /chat not found|bot was kicked|bot was blocked|not enough rights|have no rights|unauthorized|need administrator rights/i.test(String(desc || ''));
+}
+
 async function uploadBufferToTelegram(buffer, fileName, mimeType, options = {}) {
   if (TG_ACTIVE_BOTS.length === 0 || !TG_STORAGE_CHAT_ID) return null;
 
@@ -158,27 +218,58 @@ async function uploadBufferToTelegram(buffer, fileName, mimeType, options = {}) 
     : (mimeType || 'application/octet-stream');
 
   const firstBot = pickTelegramBot(options?.botSlot ?? null);
-  const attempts = [firstBot];
-  if (TG_ACTIVE_BOTS.length > 1) {
-    for (const b of TG_ACTIVE_BOTS) {
-      if (b.botIndex !== firstBot.botIndex) attempts.push(b);
-    }
+  const botQueue = [];
+  if (firstBot) botQueue.push(firstBot);
+  for (const b of getAvailableTelegramBots()) {
+    if (!botQueue.some((x) => x.botIndex === b.botIndex)) botQueue.push(b);
+  }
+  // На случай если все боты были помечены недоступными — даём шанс остальным
+  for (const b of TG_ACTIVE_BOTS) {
+    if (!botQueue.some((x) => x.botIndex === b.botIndex)) botQueue.push(b);
   }
 
   let lastErr = null;
-  for (let a = 0; a < Math.min(2, attempts.length); a++) {
-    const bot = attempts[a];
+  let botIdxCursor = 0;
+  let rateLimitRetries = 0;
+  let networkRetries = 0;
+  const maxRateLimitRetries = 3;
+
+  while (botIdxCursor < botQueue.length) {
+    const bot = botQueue[botIdxCursor];
+
+    // Если канал на паузе из-за 429 — дожидаемся окончания паузы перед отправкой
+    const waitCooldown = tgChatCooldownUntil - Date.now();
+    if (waitCooldown > 0) {
+      await tgSleep(Math.min(waitCooldown, 65000));
+    }
+
     const form = new FormData();
     form.append('chat_id', TG_STORAGE_CHAT_ID);
     const blob = new Blob([buffer], { type: uploadMime });
     form.append(fieldName, blob, safeUploadName);
 
-    const tgRes = await fetchWithTimeout(`https://api.telegram.org/bot${bot.token}/${endpoint}`, {
-      method: 'POST',
-      body: form,
-    }, REQUEST_TIMEOUT_MS);
+    let tgRes;
+    try {
+      tgRes = await fetchWithTimeout(`https://api.telegram.org/bot${bot.token}/${endpoint}`, {
+        method: 'POST',
+        body: form,
+      }, Math.max(REQUEST_TIMEOUT_MS, 15000));
+    } catch (netErr) {
+      lastErr = new Error(`[Bot #${bot.botIndex}] ${netErr.message || netErr}`);
+      if (networkRetries < 2) {
+        networkRetries += 1;
+        await tgSleep(1500);
+        continue;
+      }
+      botIdxCursor += 1;
+      networkRetries = 0;
+      continue;
+    }
+
     const tgJson = await tgRes.json().catch(() => null);
     if (tgRes.ok && tgJson && tgJson.ok && tgJson.result) {
+      // Если бот успешно отправил файл — снимаем пометку недоступности, если она была
+      tgUnavailableBots.delete(bot.botIndex);
       const r = tgJson.result;
       const fid =
         (r.video && r.video.file_id) ||
@@ -191,10 +282,31 @@ async function uploadBufferToTelegram(buffer, fileName, mimeType, options = {}) 
 
     const desc = (tgJson && tgJson.description) || `Telegram ${endpoint} failed (HTTP ${tgRes.status})`;
     lastErr = new Error(`[Bot #${bot.botIndex}] ${desc}`);
-    // При 429 / Too Many Requests пробуем следующего бота из пула
-    if (tgRes.status === 429 || /too many requests|retry after/i.test(desc)) {
+
+    // 1. chat not found / нет прав -> помечаем бота недоступным и сразу переключаемся на рабочего бота
+    if (isTelegramBotAccessError(tgRes.status, desc)) {
+      markTelegramBotUnavailable(bot.botIndex, desc);
+      botIdxCursor += 1;
       continue;
     }
+
+    // 2. 429 Too Many Requests: retry after N -> ждём (N + 1) секунд и повторяем до 3 раз
+    if (tgRes.status === 429 || /too many requests|retry after/i.test(desc)) {
+      if (rateLimitRetries < maxRateLimitRetries) {
+        rateLimitRetries += 1;
+        const retrySec = parseTelegramRetryAfterSec(tgJson, desc);
+        const waitMs = (retrySec + 1) * 1000;
+        tgChatCooldownUntil = Math.max(tgChatCooldownUntil, Date.now() + waitMs);
+        console.warn(`[TG 429 Bot #${bot.botIndex}] Лимит Telegram: пауза ${retrySec + 1}с (попытка ${rateLimitRetries}/${maxRateLimitRetries})`);
+        await tgSleep(waitMs);
+        continue;
+      }
+      // Если после 3 пауз всё ещё 429 — пробуем следующего бота
+      botIdxCursor += 1;
+      rateLimitRetries = 0;
+      continue;
+    }
+
     throw lastErr;
   }
 
@@ -2797,6 +2909,9 @@ app.get('/api/admin/yamiko-import/status', (_req, res) => {
     timeoutMs: REQUEST_TIMEOUT_MS,
     lastRunAt: yamikoImportLastRunAt,
     currentCycleUrlsCount: yamikoCurrentCycleUrls.length,
+    unavailableBots: Array.from(tgUnavailableBots.entries())
+      .filter(([, info]) => info.retryAt > Date.now())
+      .map(([botIndex, info]) => ({ botIndex, reason: info.reason })),
     liveBots: Object.values(yamikoLiveBots),
     lastSummary: yamikoImportLastSummary,
   });
