@@ -62,6 +62,11 @@ app.get('/health', async (_req, res) => {
       role: 'uploader-worker',
       botsCount: TG_ACTIVE_BOTS.length,
       activeBots: TG_ACTIVE_BOTS.map((b) => b.botIndex),
+      linkDownloadBots: getLinkDownloadBots().map((b) => b.botIndex),
+      unavailableBots: Array.from(tgUnavailableBots.entries())
+        .filter(([, info]) => info.retryAt > Date.now())
+        .map(([botIndex, info]) => ({ botIndex, reason: info.reason })),
+      linkDownloadBots: getLinkDownloadBots().map((b) => b.botIndex),
       unavailableBots: Array.from(tgUnavailableBots.entries())
         .filter(([, info]) => info.retryAt > Date.now())
         .map(([botIndex, info]) => ({ botIndex, reason: info.reason })),
@@ -84,12 +89,14 @@ app.use('/api', (req, res, next) => {
   return next();
 });
 
-// --- Пул из 4 Telegram-ботов (Round-Robin + привязка file_id к боту через &bot=N) ---
+// --- Пул из 6 Telegram-ботов (Боты #1-#3 автоимпорт, #4 ручные/резерв, #5-#6 выделены на загрузку по ссылкам) ---
 const TG_BOT_TOKENS = [
   process.env.TELEGRAM_BOT_TOKEN || process.env.BOT_TOKEN || '',
   process.env.TELEGRAM_BOT_TOKEN_2 || '',
   process.env.TELEGRAM_BOT_TOKEN_3 || '',
   process.env.TELEGRAM_BOT_TOKEN_4 || '',
+  process.env.TELEGRAM_BOT_TOKEN_5 || process.env.TELEGRAM_LINK_BOT_TOKEN_1 || '',
+  process.env.TELEGRAM_BOT_TOKEN_6 || process.env.TELEGRAM_LINK_BOT_TOKEN_2 || '',
 ].map((t) => String(t || '').trim());
 
 const TG_ACTIVE_BOTS = TG_BOT_TOKENS
@@ -136,6 +143,18 @@ function markTelegramBotUnavailable(botIndex, reason) {
 function getAvailableTelegramBots() {
   const healthy = TG_ACTIVE_BOTS.filter((b) => isTelegramBotAvailable(b.botIndex));
   return healthy.length > 0 ? healthy : TG_ACTIVE_BOTS;
+}
+
+// Боты для загрузки по ссылкам: приоритет у выделенных Бота #5 и Бота #6 (плюс доступные резервные)
+function getLinkDownloadBots() {
+  const healthy = getAvailableTelegramBots();
+  const dedicated = healthy.filter((b) => b.botIndex >= 5);
+  if (dedicated.length > 0) {
+    // Сначала идут выделенные боты #5 и #6, затем остальные здоровые (например #4) для ускорения пачек
+    const extras = healthy.filter((b) => b.botIndex < 5 && b.botIndex >= 4);
+    return [...dedicated, ...extras];
+  }
+  return healthy;
 }
 
 function getTelegramBotTokenByIndex(botIndex) {
@@ -340,12 +359,14 @@ async function resolveTelegramFilePath(botToken, botIndex, rawFileId) {
   return { ok: true, filePath: infoJson.result.file_path };
 }
 
-// Загрузка страниц главы: либо через 1 выделенного бота (fixedBotSlot), либо пачками по свободным ботам
+// Загрузка страниц главы: либо через 1 выделенного бота (fixedBotSlot), либо через ботов для ссылок (#5, #6 и др.)
 async function mirrorPagesInParallel(rawPages, buildTagFn, refererUrl, options = {}) {
   const list = Array.isArray(rawPages) ? rawPages.filter(Boolean) : [];
   if (!list.length) return [];
   const hasFixedBot = options.fixedBotSlot != null && Number.isFinite(Number(options.fixedBotSlot));
-  const concurrency = hasFixedBot ? 1 : Math.max(1, Math.min(4, TG_ACTIVE_BOTS.length || 1));
+  const linkPool = options.preferLinkBots ? getLinkDownloadBots() : getAvailableTelegramBots();
+  const activePool = linkPool.length > 0 ? linkPool : TG_ACTIVE_BOTS;
+  const concurrency = hasFixedBot ? 1 : Math.max(1, Math.min(6, activePool.length || 1));
   const stored = new Array(list.length).fill('');
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
   const isVk = Boolean(options.isVk);
@@ -358,7 +379,14 @@ async function mirrorPagesInParallel(rawPages, buildTagFn, refererUrl, options =
     for (let offset = 0; offset < concurrency && start + offset < list.length; offset++) {
       const idx = start + offset;
       const tag = buildTagFn(idx);
-      const botSlot = hasFixedBot ? Number(options.fixedBotSlot) : offset;
+      let botSlot = offset;
+      if (hasFixedBot) {
+        botSlot = Number(options.fixedBotSlot);
+      } else if (activePool.length > 0) {
+        const chosenBot = activePool[offset % activePool.length];
+        const foundSlot = TG_ACTIVE_BOTS.findIndex((b) => b.botIndex === chosenBot.botIndex);
+        botSlot = foundSlot >= 0 ? foundSlot : offset;
+      }
       const task = (async () => {
         const tgUrl = isVk
           ? await mirrorImageToTelegramForVk(list[idx], tag, { botSlot })
@@ -494,8 +522,6 @@ function mcityIsRussianChapter(chap) {
   if (!title) return true;
   if (mcityHasNonRussianLangTag(title)) return false;
   if (mcityHasUkrainianOnlyLetters(title)) return false;
-  if (/^\s*(?:ch(?:apter|\.)?|vol(?:ume|\.)?|ep(?:isode|\.)?)\s*\d/i.test(title) && !mcityHasRussianLetters(title)) return false;
-  if (!mcityHasRussianLetters(title) && /[a-zA-Z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/.test(title)) return false;
   return true;
 }
 
@@ -504,14 +530,12 @@ function mcityIsRussianManga(manga, ruChaptersCount = 0) {
   const rawLang = String(manga.lang || manga.language || '').trim().toLowerCase();
   if (rawLang && rawLang !== 'ru' && !rawLang.startsWith('ru-')) return false;
   const title = String(manga.title || '').trim();
-  const desc = String(manga.description || '').trim();
   if (!title) return false;
   if (mcityHasNonRussianLangTag(title)) return false;
   if (mcityHasUkrainianOnlyLetters(title)) return false;
-  if (mcityHasRussianLetters(title)) return true;
-  // Если название написано латиницей, разрешаем только если есть русское описание И русские главы
-  if (ruChaptersCount > 0 && mcityHasRussianLetters(desc) && !mcityHasUkrainianOnlyLetters(desc)) return true;
-  return false;
+  // Русскоязычные источники (yamiko.me, mangashi.org, mangahub.ru) часто имеют латинские названия
+  // (например Solo Leveling, One Piece, Nano Machine), поэтому не отклоняем их из-за латиницы в заголовке.
+  return true;
 }
 
 async function ensureVkMangaAndChaptersSchema() {
@@ -4106,8 +4130,13 @@ async function mangaHubSaveChapterToDbAndSupabase(mangaId, mangaTitle, chapterSe
 async function mangaHubEnqueueDownloadJob(item, options = {}) {
   await ensureMangaHubTables();
   await ensureVkMangaAndChaptersSchema();
-  const sourceUrl = mangaHubSafeUrl(item?.sourceUrl || item?.url);
+  let sourceUrl = mangaHubSafeUrl(item?.sourceUrl || item?.url);
   if (!sourceUrl) throw new Error('Некорректная ссылка на мангу (разрешены mangashi.org, mangahub.ru, yamiko.me)');
+  // Если вставили ссылку на конкретную главу — автоматически приводим к URL карточки самой манги
+  const derivedParent = mangaHubGetMangaPathPrefix(sourceUrl);
+  if (derivedParent && /\/(?:chapter|chapters|read|glava[-_])/i.test(sourceUrl)) {
+    sourceUrl = derivedParent;
+  }
   const sourceName = mangaHubNormalizeText(item?.sourceName || item?.source) || mangaHubDetectSourceName(sourceUrl);
   const autoSync = item?.autoSync !== false;
   const isAutoUpdate = Boolean(options.isAutoUpdate);
@@ -4182,7 +4211,7 @@ async function mangaHubEnqueueDownloadJob(item, options = {}) {
   const finalMangaId = createdManga?.id || item?.mangaId || null;
   const finalCover = createdManga?.cover || coverRaw;
 
-  // Если эта манга уже в очереди или качается — возвращаем существующую задачу + профиль
+  // Если эта манга уже в очереди или качается — возвращаем её (а если была на паузе и запущена вручную — возобновляем!)
   const existing = await pool.query(
     `SELECT * FROM public.manga_hub_download_jobs
      WHERE source_url = $1 AND status IN ('queued', 'downloading', 'paused')
@@ -4190,7 +4219,16 @@ async function mangaHubEnqueueDownloadJob(item, options = {}) {
     [sourceUrl]
   );
   if (existing.rows.length > 0) {
-    return { job: existing.rows[0], manga: createdManga, alreadyQueued: true };
+    const exJob = existing.rows[0];
+    if (exJob.status === 'paused' && !isAutoUpdate) {
+      const resumed = await pool.query(
+        `UPDATE public.manga_hub_download_jobs SET status = 'queued', last_error = NULL, updated_at = NOW() WHERE id = $1 RETURNING *`,
+        [exJob.id]
+      );
+      setTimeout(() => { mangaHubProcessNextDownloadJob().catch(() => {}); }, 200);
+      return { job: resumed.rows[0] || exJob, manga: createdManga, alreadyQueued: false };
+    }
+    return { job: exJob, manga: createdManga, alreadyQueued: true };
   }
 
   const jobId = 'dl_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex');
@@ -4208,7 +4246,7 @@ async function mangaHubEnqueueDownloadJob(item, options = {}) {
   return { job: rows[0], manga: createdManga, alreadyQueued: false };
 }
 
-const MANGA_HUB_CONCURRENCY = Math.max(1, Math.min(5, Number(process.env.MANGA_HUB_CONCURRENCY) || 3));
+const MANGA_HUB_CONCURRENCY = Math.max(1, Math.min(6, Number(process.env.MANGA_HUB_CONCURRENCY) || 3));
 const MANGA_HUB_BATCH_CHAPTERS = Math.max(5, Math.min(30, Number(process.env.MANGA_HUB_BATCH_CHAPTERS) || 15));
 const mangaHubActiveJobIds = new Set();
 
@@ -4642,12 +4680,12 @@ async function mangaHubRunSingleDownloadJob(job) {
     parsed = await mangaHubExpandChapterList(parsed, { maxChapterPages: 6 });
     const rawChapters = Array.isArray(parsed.chapters) ? parsed.chapters : [];
 
-    // Индексируем найденные главы по целому номеру
+    // Индексируем найденные главы по целому номеру (включая Пролог / Главу 0)
     const chaptersByNum = new Map();
     for (const ch of rawChapters) {
       if (ch && ch.chapterNumber != null && Number.isFinite(Number(ch.chapterNumber))) {
         const n = Math.floor(Number(ch.chapterNumber));
-        if (n >= 1 && !chaptersByNum.has(n)) {
+        if (n >= 0 && !chaptersByNum.has(n)) {
           chaptersByNum.set(n, { ...ch, chapterNumber: n });
         }
       }
@@ -4722,19 +4760,28 @@ async function mangaHubRunSingleDownloadJob(job) {
       }
     } catch (_) {}
 
-    // 3. ЖЁСТКАЯ ПОСЛЕДОВАТЕЛЬНАЯ ПРОВЕРКА ГЛАВ: 1 -> 2 -> 3 -> ... (батчи по 10-15 глав)
+    // 3. ПОСЛЕДОВАТЕЛЬНАЯ ПРОВЕРКА ГЛАВ (учитываем Пролог/0 или старт не с 1-й главы на источнике)
     const idx = await ymLoadExistingChapterIndexes(mangaRecord.id);
     const batchLimit = MANGA_HUB_BATCH_CHAPTERS; // 15 глав за один проход
-    const maxChapterCheck = Math.max(remoteTotalChapters, idx.maxSeq + batchLimit, 1);
+    const indexedNumsSorted = Array.from(chaptersByNum.keys()).sort((a, b) => a - b);
+    const minFoundNum = indexedNumsSorted.length > 0 ? indexedNumsSorted[0] : 1;
+    let startExpectedNum = 1;
+    if (chaptersByNum.has(0) && !idx.existingChapterPagesMap.has('num:0')) {
+      startExpectedNum = 0;
+    } else if (idx.maxSeq === 0 && !chaptersByNum.has(1) && minFoundNum > 1 && minFoundNum <= 30) {
+      // На источнике нумерация начинается не с 1-й главы — стартуем с реальной первой доступной главы
+      startExpectedNum = minFoundNum;
+    }
+    const maxChapterCheck = Math.max(remoteTotalChapters, idx.maxSeq + batchLimit, startExpectedNum + batchLimit, 1);
 
     let downloadedCount = 0;
     let skippedCount = 0;
     const chapterErrors = [];
     let abortedByUser = false;
-    let prevChapterUrl = chaptersByNum.get(1)?.chapterUrl || null;
+    let prevChapterUrl = chaptersByNum.get(startExpectedNum)?.chapterUrl || chaptersByNum.get(1)?.chapterUrl || null;
     let stoppedAtMissingNum = null;
 
-    for (let expectedNum = 1; expectedNum <= maxChapterCheck; expectedNum++) {
+    for (let expectedNum = startExpectedNum; expectedNum <= maxChapterCheck; expectedNum++) {
       if (downloadedCount >= batchLimit) break;
 
       // Проверяем паузу/удаление задачи
@@ -4831,6 +4878,7 @@ async function mangaHubRunSingleDownloadJob(job) {
           (p) => `${mangaRecord.id}_ch${expectedNum}_p${p + 1}`,
           targetChap.chapterUrl,
           {
+            preferLinkBots: true,
             pauseMs: 180,
             onProgress: (doneCount) =>
               pool.query(
