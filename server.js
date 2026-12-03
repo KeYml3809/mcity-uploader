@@ -238,8 +238,10 @@ async function mirrorPagesInParallel(rawPages, buildTagFn, refererUrl, options =
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
   const isVk = Boolean(options.isVk);
   const pauseMs = Math.max(80, Number(options.pauseMs ?? 180));
+  const shouldAbort = typeof options.shouldAbort === 'function' ? options.shouldAbort : null;
 
   for (let start = 0; start < list.length; start += concurrency) {
+    if (shouldAbort && shouldAbort()) break;
     const batch = [];
     for (let offset = 0; offset < concurrency && start + offset < list.length; offset++) {
       const idx = start + offset;
@@ -1011,6 +1013,19 @@ let yamikoImportLastRunAt = null;
 let yamikoImportLastSummary = null;
 let yamikoLiveBots = {};
 
+// Управление циклом и пропусками Yamiko
+let yamikoCycleToken = 0;                 // инкремент мгновенно останавливает старый цикл
+let yamikoCurrentCycleUrls = [];          // тайтлы текущего цикла
+let yamikoSkipOnceUrls = new Set();       // пропуск тайтлов прошлого цикла (действует ровно 1 цикл)
+let yamikoSkipBots = new Set();           // боты, которым нажали «Пропустить мангу»
+let yamikoSkippedInCycle = new Set();     // URL, пропущенные вручную в текущем цикле
+let yamikoLastConfig = {
+  urls: [String(process.env.YAMIKO_START_URL || 'https://yamiko.me/catalog').trim()],
+  maxMangas: Math.max(1, Math.min(50, Number(process.env.YAMIKO_MAX_MANGAS || 9) || 9)),
+  maxCatalogPages: Math.max(1, Math.min(10, Number(process.env.YAMIKO_MAX_CATALOG_PAGES || 2) || 2)),
+  maxChapters: Math.max(1, Math.min(100, Number(process.env.YAMIKO_MAX_CHAPTERS || 15) || 15)),
+};
+
 function updateYamikoBotState(botNum, patch) {
   const key = `bot_${botNum}`;
   yamikoLiveBots[key] = {
@@ -1367,20 +1382,21 @@ async function ymFetchHtml(url, referer = 'https://yamiko.me/') {
   throw new Error(`HTTP ${lastStatus || 429} при запросе ${url}`);
 }
 
-async function ymDiscoverMangaUrls(startUrl, maxCatalogPages = 1, maxMangas = 20) {
+async function ymDiscoverMangaUrls(startUrl, maxCatalogPages = 1, maxMangas = 20, excludeUrls = new Set()) {
   const discovered = [];
   const seenMangaUrls = new Set();
   const visitedCatalogPages = new Set();
   const queue = [startUrl];
+  const effectiveMaxPages = excludeUrls.size > 0 ? Math.max(maxCatalogPages + 3, 5) : maxCatalogPages;
 
-  while (queue.length > 0 && visitedCatalogPages.size < maxCatalogPages && seenMangaUrls.size < maxMangas) {
+  while (queue.length > 0 && visitedCatalogPages.size < effectiveMaxPages && seenMangaUrls.size < maxMangas) {
     const currentUrl = queue.shift();
     if (!currentUrl || visitedCatalogPages.has(currentUrl)) continue;
     visitedCatalogPages.add(currentUrl);
 
     if (ymIsSingleMangaUrl(currentUrl)) {
       const canon = ymCanonicalMangaUrl(currentUrl);
-      if (!seenMangaUrls.has(canon)) {
+      if (!seenMangaUrls.has(canon) && !excludeUrls.has(canon)) {
         seenMangaUrls.add(canon);
         discovered.push(canon);
       }
@@ -1396,13 +1412,13 @@ async function ymDiscoverMangaUrls(startUrl, maxCatalogPages = 1, maxMangas = 20
       const abs = ymToAbsUrl(currentUrl, href);
       if (!abs || !ymIsSingleMangaUrl(abs)) return;
       const canon = ymCanonicalMangaUrl(abs);
-      if (!seenMangaUrls.has(canon)) {
+      if (!seenMangaUrls.has(canon) && !excludeUrls.has(canon)) {
         seenMangaUrls.add(canon);
         discovered.push(canon);
       }
     });
 
-    if (visitedCatalogPages.size < maxCatalogPages) {
+    if (visitedCatalogPages.size < effectiveMaxPages) {
       $('a[href]').each((_, el) => {
         const href = String($(el).attr('href') || '').trim();
         if (!href) return;
@@ -1415,9 +1431,19 @@ async function ymDiscoverMangaUrls(startUrl, maxCatalogPages = 1, maxMangas = 20
           }
         } catch {}
       });
+
+      if (queue.length === 0 && seenMangaUrls.size < maxMangas) {
+        try {
+          const curParsed = new URL(currentUrl);
+          const curPage = Math.max(1, Number(curParsed.searchParams.get('page') || 1));
+          curParsed.searchParams.set('page', String(curPage + 1));
+          const nextPageUrl = curParsed.href;
+          if (!visitedCatalogPages.has(nextPageUrl)) queue.push(nextPageUrl);
+        } catch {}
+      }
     }
 
-    if (queue.length > 0 && visitedCatalogPages.size < maxCatalogPages && seenMangaUrls.size < maxMangas) {
+    if (queue.length > 0 && visitedCatalogPages.size < effectiveMaxPages && seenMangaUrls.size < maxMangas) {
       await ymJitter(1500);
     }
   }
@@ -2336,8 +2362,17 @@ async function ymSaveAndSyncChapter(mangaId, mangaTitle, chapterSeq, chapterTitl
   );
 }
 
-async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1, maxChapters = 10, mangaDelayMs = 2500, chapterDelayMs = 1800, pageDelayMs = 450, } = {}) {
-  if (isYamikoImportRunning) {
+async function runYamikoImport({
+  urls = [],
+  maxMangas = 10,
+  maxCatalogPages = 1,
+  maxChapters = 10,
+  mangaDelayMs = 2500,
+  chapterDelayMs = 1800,
+  pageDelayMs = 450,
+  forceRestart = false,
+} = {}) {
+  if (isYamikoImportRunning && !forceRestart) {
     return { skipped: true, reason: 'already_running' };
   }
 
@@ -2353,9 +2388,18 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
     throw new Error('Укажите URL главной страницы, каталога или страницы манги на yamiko.me');
   }
 
+  yamikoLastConfig = { urls: rawInputUrls, maxMangas, maxCatalogPages, maxChapters };
+
+  const myCycleToken = ++yamikoCycleToken;
   isYamikoImportRunning = true;
   yamikoImportLastRunAt = new Date().toISOString();
   yamikoLiveBots = {};
+  yamikoSkipBots.clear();
+  yamikoSkippedInCycle.clear();
+
+  // Забираем список пропусков после сброса и СРАЗУ очищаем (действует ровно 1 цикл!)
+  const excludeFromPrevCycle = new Set(yamikoSkipOnceUrls);
+  yamikoSkipOnceUrls.clear();
 
   const limitMangas = Math.max(1, Math.min(50, Number(maxMangas) || 10));
   const limitCatalogPages = Math.max(1, Math.min(10, Number(maxCatalogPages) || 1));
@@ -2364,9 +2408,14 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
   const chapDelay = Math.max(500, Math.min(15000, Number(chapterDelayMs) || 1800));
   const pgDelay = Math.max(150, Math.min(5000, Number(pageDelayMs) || 450));
 
+  // Небольшой запас тайтлов (+6), чтобы при ошибке/пропуске бот сразу брал следующий и не простаивал
+  const discoverQuota = Math.min(60, limitMangas + 6);
+
   const summary = {
+    cycleToken: myCycleToken,
     startedAt: yamikoImportLastRunAt,
     inputUrls: rawInputUrls,
+    skippedFromPrevCycleCount: excludeFromPrevCycle.size,
     discoveredMangaUrls: [],
     createdMangas: [],
     syncedMangas: [],
@@ -2384,10 +2433,10 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
 
     const targetMangaUrls = [];
     const seenTargetUrls = new Set();
-
     const forcedChapterByMangaUrl = new Map();
+
     for (const srcUrl of rawInputUrls) {
-      if (targetMangaUrls.length >= limitMangas) break;
+      if (targetMangaUrls.length >= discoverQuota) break;
       if (ymIsChapterPageUrl(srcUrl)) {
         const parentMangaUrl = ymDeriveMangaUrlFromChapterUrl(srcUrl);
         if (parentMangaUrl) {
@@ -2396,7 +2445,7 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
             forcedChapterByMangaUrl.set(canonParent, []);
           }
           forcedChapterByMangaUrl.get(canonParent).push(srcUrl);
-          if (!seenTargetUrls.has(canonParent) && targetMangaUrls.length < limitMangas) {
+          if (!seenTargetUrls.has(canonParent) && !excludeFromPrevCycle.has(canonParent) && targetMangaUrls.length < discoverQuota) {
             seenTargetUrls.add(canonParent);
             targetMangaUrls.push(canonParent);
           }
@@ -2404,9 +2453,14 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
         }
       }
       try {
-        const found = await ymDiscoverMangaUrls(srcUrl, limitCatalogPages, limitMangas - targetMangaUrls.length);
+        const found = await ymDiscoverMangaUrls(
+          srcUrl,
+          limitCatalogPages,
+          discoverQuota - targetMangaUrls.length,
+          excludeFromPrevCycle
+        );
         for (const u of found) {
-          if (!seenTargetUrls.has(u) && targetMangaUrls.length < limitMangas) {
+          if (!seenTargetUrls.has(u) && targetMangaUrls.length < discoverQuota) {
             seenTargetUrls.add(u);
             targetMangaUrls.push(u);
           }
@@ -2417,6 +2471,7 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
     }
 
     summary.discoveredMangaUrls = targetMangaUrls;
+    yamikoCurrentCycleUrls = [...targetMangaUrls];
 
     // 1 манга на 1 бота одновременно (максимум 3 бота из 4, чтобы 4-й бот всегда оставался свободным!)
     const maxYamikoBots = TG_ACTIVE_BOTS.length >= 2
@@ -2425,26 +2480,48 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
     const workerCount = Math.min(maxYamikoBots, Math.max(1, targetMangaUrls.length));
     let nextMangaCursor = 0;
 
-    console.log(`[Yamiko Auto-Import] Запуск: тайтлов=${targetMangaUrls.length}, параллельных ботов=${workerCount} (слоты #1..#${workerCount}, свободный бот=#${TG_ACTIVE_BOTS.length >= 2 ? TG_ACTIVE_BOTS.length : 1})`);
+    console.log(`[Yamiko Cycle #${myCycleToken}] Тайтлов в пуле=${targetMangaUrls.length}, пропущено с прошлого цикла=${excludeFromPrevCycle.size}, ботов=${workerCount} (слоты #1..#${workerCount}, свободный бот=#${TG_ACTIVE_BOTS.length >= 2 ? TG_ACTIVE_BOTS.length : 1})`);
+
+    const isCycleAborted = () => myCycleToken !== yamikoCycleToken;
+    const shouldSkipCurrentManga = (botNum, mangaUrl) =>
+      isCycleAborted() || yamikoSkipBots.has(botNum) || yamikoSkippedInCycle.has(mangaUrl);
 
     const runYamikoBotWorker = async (botSlot) => {
       const botNum = TG_ACTIVE_BOTS[botSlot]?.botIndex || (botSlot + 1);
-      // Разносим старт 3 ботов (0с, 3с, 6с), чтобы не бить в yamiko.me залпом с одного IP
       if (botSlot > 0) {
-        await ymSleep(botSlot * 3000);
+        await ymSleep(botSlot * 2500);
       }
-      while (true) {
+
+      while (!isCycleAborted()) {
         const currentIdx = nextMangaCursor++;
         if (currentIdx >= targetMangaUrls.length) break;
+
         const mangaUrl = targetMangaUrls[currentIdx];
+        if (yamikoSkippedInCycle.has(mangaUrl)) continue;
+        yamikoSkipBots.delete(botNum);
+
         if (currentIdx >= workerCount) {
           await ymJitter(mDelay);
         }
+        if (isCycleAborted()) break;
 
         try {
-          updateYamikoBotState(botNum, { state: 'parsing_manga', mangaUrl, mangaTitle: '', currentChapter: null, lastError: null });
+          updateYamikoBotState(botNum, {
+            state: 'parsing_manga',
+            mangaUrl,
+            mangaTitle: '',
+            currentChapter: null,
+            lastError: null,
+          });
           console.log(`[Yamiko Bot #${botNum}] Старт манги: ${mangaUrl}`);
+
           const { manga, chapters: parsedChapters } = await ymParseMangaPage(mangaUrl);
+          if (shouldSkipCurrentManga(botNum, mangaUrl)) {
+            console.log(`[Yamiko Bot #${botNum}] Пропущена манга: ${manga.title}`);
+            yamikoSkipBots.delete(botNum);
+            continue;
+          }
+
           const combinedMap = new Map();
           for (const c of parsedChapters) {
             const k = c.num !== null && Number.isFinite(c.num) ? `num:${c.num}` : ymStripQuery(c.url);
@@ -2503,6 +2580,12 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
           let prevChapUrl = ymChaptersByNum.get(1)?.chapterUrl || null;
 
           for (let expectedNum = 1; expectedNum <= maxExpected && savedForManga < limitChapters; expectedNum++) {
+            if (shouldSkipCurrentManga(botNum, mangaUrl)) {
+              console.log(`[Yamiko Bot #${botNum}] Пропуск «${mangaRow.title}» — переход к следующему тайтлу`);
+              yamikoSkipBots.delete(botNum);
+              break;
+            }
+
             const existingChap = idx.existingChapterPagesMap.get(`num:${expectedNum}`) || null;
             if (existingChap && existingChap.pagesCount > 2) {
               summary.skippedDuplicateChapters += 1;
@@ -2512,14 +2595,25 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
             }
 
             await ymJitter(chapDelay);
-            updateYamikoBotState(botNum, { state: 'downloading_chapter', mangaTitle: mangaRow.title, currentChapter: expectedNum });
+            if (shouldSkipCurrentManga(botNum, mangaUrl)) {
+              yamikoSkipBots.delete(botNum);
+              break;
+            }
+
+            updateYamikoBotState(botNum, {
+              state: 'downloading_chapter',
+              mangaUrl,
+              mangaTitle: mangaRow.title,
+              currentChapter: expectedNum,
+            });
+
             try {
               const targetChap = await mangaHubFindNextSequentialChapter(parsedPseudoManga, ymChaptersByNum, expectedNum, prevChapUrl, highestFound, mangaId);
               if (!targetChap || !targetChap.chapterUrl) {
                 if (expectedNum <= highestFound) {
                   summary.errors.push(`[Bot #${botNum}] «${mangaRow.title}»: остановлено на главе ${expectedNum}`);
                 }
-                break;
+                break; // Личный сброс тайтла для бота — сразу переходит к следующему
               }
               prevChapUrl = targetChap.chapterUrl;
               const resolvedTitle = mangaHubCleanChapterTitle(targetChap.chapter || `Глава ${expectedNum}`, expectedNum);
@@ -2532,8 +2626,7 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
                 ? targetChap._prefetchedPages
                 : await ymParseChapterImages(targetChap.chapterUrl, manga.coverRaw);
               if (!rawPages.length) {
-                summary.errors.push(`[Bot #${botNum}] «${mangaRow.title}» ${resolvedTitle}: страницы не найдены`);
-                break;
+                throw new Error('Страницы не найдены');
               }
 
               // Все страницы этой манги грузятся СТРОГО через своего выделенного бота (botSlot)
@@ -2541,12 +2634,19 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
                 rawPages,
                 (p) => `${mangaId}_ch${expectedNum}_p${p + 1}`,
                 targetChap.chapterUrl,
-                { fixedBotSlot: botSlot, pauseMs: Math.min(260, pgDelay) }
+                {
+                  fixedBotSlot: botSlot,
+                  pauseMs: Math.min(260, pgDelay),
+                  shouldAbort: () => shouldSkipCurrentManga(botNum, mangaUrl),
+                }
               );
 
-              if (!storedPages.length) {
-                summary.errors.push(`[Bot #${botNum}] «${mangaRow.title}» ${resolvedTitle}: не удалось сохранить страницы`);
+              if (shouldSkipCurrentManga(botNum, mangaUrl)) {
+                yamikoSkipBots.delete(botNum);
                 break;
+              }
+              if (!storedPages.length) {
+                throw new Error('Не удалось сохранить страницы в Telegram');
               }
 
               await ymSaveAndSyncChapter(mangaId, mangaRow.title, expectedNum, resolvedTitle, storedPages);
@@ -2562,6 +2662,7 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
               savedForManga += 1;
               updateYamikoBotState(botNum, {
                 state: 'saved_chapter',
+                mangaUrl,
                 mangaTitle: mangaRow.title,
                 currentChapter: expectedNum,
                 savedChapters: ((yamikoLiveBots[`bot_${botNum}`]?.savedChapters || 0) + 1),
@@ -2578,9 +2679,12 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
               summary.addedChapters.push(addedInfo);
               summary.syncedChapters.push(addedInfo);
             } catch (chErr) {
+              // Ошибка при загрузке главы (таймаут, 429 и т.д.) -> личный сброс и немедленный переход к следующему тайтлу
               const errMsg = chErr.message || String(chErr);
+              console.warn(`[Yamiko Bot #${botNum}] Ошибка на «${mangaRow.title}» гл.${expectedNum} (${errMsg}) -> переход к следующему тайтлу`);
               updateYamikoBotState(botNum, {
-                state: 'chapter_error',
+                state: 'switching_after_error',
+                mangaUrl,
                 mangaTitle: mangaRow.title,
                 currentChapter: expectedNum,
                 lastError: errMsg,
@@ -2591,9 +2695,11 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
             }
           }
         } catch (mErr) {
+          // Ошибка на самой манге -> личный сброс и немедленный переход к следующему тайтлу
           const errMsg = mErr.message || String(mErr);
+          console.warn(`[Yamiko Bot #${botNum}] Ошибка манги ${mangaUrl} (${errMsg}) -> переход к следующему тайтлу`);
           updateYamikoBotState(botNum, {
-            state: 'manga_error',
+            state: 'switching_after_error',
             mangaUrl,
             lastError: errMsg,
             errorsCount: ((yamikoLiveBots[`bot_${botNum}`]?.errorsCount || 0) + 1),
@@ -2601,7 +2707,7 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
           summary.errors.push(`[Bot #${botNum}] URL ${mangaUrl}: ${errMsg}`);
         }
       }
-      updateYamikoBotState(botNum, { state: 'idle' });
+      updateYamikoBotState(botNum, { state: isCycleAborted() ? 'reset' : 'idle' });
     };
 
     await Promise.all(Array.from({ length: workerCount }, (_, slot) => runYamikoBotWorker(slot)));
@@ -2611,7 +2717,9 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
   } finally {
     summary.finishedAt = new Date().toISOString();
     yamikoImportLastSummary = summary;
-    isYamikoImportRunning = false;
+    if (myCycleToken === yamikoCycleToken) {
+      isYamikoImportRunning = false;
+    }
   }
 
   return summary;
@@ -2640,12 +2748,55 @@ app.post('/api/admin/yamiko-import', async (req, res) => {
   }
 });
 
+// Сброс текущего цикла: тайтлы текущего цикла пропускаются ровно на 1 следующий цикл, сразу стартует новый цикл
+app.post('/api/admin/yamiko-import/reset-cycle', async (_req, res) => {
+  try {
+    const prevUrls = Array.isArray(yamikoCurrentCycleUrls) ? [...yamikoCurrentCycleUrls] : [];
+    yamikoSkipOnceUrls = new Set(prevUrls);
+    yamikoCycleToken += 1;
+    isYamikoImportRunning = false;
+
+    setTimeout(() => {
+      runYamikoImport({ ...yamikoLastConfig, forceRestart: true }).catch((err) => {
+        console.error('[Yamiko Reset-Cycle]:', err && err.message ? err.message : err);
+      });
+    }, 300);
+
+    return res.json({
+      success: true,
+      message: 'Цикл сброшен. Запущен новый цикл с другими тайтлами.',
+      skippedForNextCycleCount: prevUrls.length,
+      cycleToken: yamikoCycleToken + 1,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message || 'Ошибка сброса цикла' });
+  }
+});
+
+// Пропуск манги для конкретного бота (или по mangaUrl) в текущем цикле
+app.post('/api/admin/yamiko-import/skip-manga', async (req, res) => {
+  try {
+    const botIndex = Number(req.body?.botIndex || 0);
+    const mangaUrl = String(req.body?.mangaUrl || '').trim();
+    if (!botIndex && !mangaUrl) {
+      return res.status(400).json({ success: false, error: 'Укажите botIndex или mangaUrl' });
+    }
+    if (botIndex > 0) yamikoSkipBots.add(botIndex);
+    if (mangaUrl) yamikoSkippedInCycle.add(mangaUrl);
+    return res.json({ success: true, botIndex: botIndex || null, mangaUrl: mangaUrl || null });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message || 'Ошибка пропуска манги' });
+  }
+});
+
 app.get('/api/admin/yamiko-import/status', (_req, res) => {
   return res.json({
     success: true,
     running: isYamikoImportRunning,
+    cycleToken: yamikoCycleToken,
     timeoutMs: REQUEST_TIMEOUT_MS,
     lastRunAt: yamikoImportLastRunAt,
+    currentCycleUrlsCount: yamikoCurrentCycleUrls.length,
     liveBots: Object.values(yamikoLiveBots),
     lastSummary: yamikoImportLastSummary,
   });
