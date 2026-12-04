@@ -1533,7 +1533,7 @@ const hostRateState = new Map();
 function getHostMinIntervalMs(hostname) {
   const h = String(hostname || '').toLowerCase();
   if (h.includes('yamiko')) return Math.max(900, Number(process.env.YAMIKO_HTML_DELAY_MS) || 1400);
-  if (h.includes('mangashi') || h.includes('mangahub')) return 550;
+  if (h.includes('mangashi') || h.includes('manga-shi') || h.includes('mangahub')) return 550;
   return 350;
 }
 
@@ -3072,6 +3072,7 @@ const MANGA_HUB_ALLOWED_HOSTS = new Set([
   'mangahub.ru', 'www.mangahub.ru',
   'yamiko.me', 'www.yamiko.me',
   'mangashi.org', 'www.mangashi.org',
+  'manga-shi.org', 'www.manga-shi.org',
 ]);
 
 let mangaHubScanRunning = false;
@@ -3086,7 +3087,22 @@ function mangaHubSafeUrl(raw, base) {
   try {
     const u = new URL(String(raw || ''), base || undefined);
     if (!['http:', 'https:'].includes(u.protocol)) return null;
-    if (!MANGA_HUB_ALLOWED_HOSTS.has(u.hostname.toLowerCase())) return null;
+    const h = u.hostname.toLowerCase();
+    // Защита от SSRF: разрешаем любые публичные сайты манги (включая manga-shi.org, yamiko.me, mangahub.ru и др.)
+    if (
+      h === 'localhost' ||
+      h === '0.0.0.0' ||
+      h === '::1' ||
+      h.endsWith('.local') ||
+      h.endsWith('.internal') ||
+      /^127\./.test(h) ||
+      /^10\./.test(h) ||
+      /^192\.168\./.test(h) ||
+      /^169\.254\./.test(h) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h)
+    ) {
+      return null;
+    }
     u.hash = '';
     return u.toString();
   } catch (_) { return null; }
@@ -3114,7 +3130,7 @@ function mangaHubDetectSourceName(rawUrl, fallback = '') {
     const host = new URL(rawUrl).hostname.toLowerCase();
     if (host.includes('yamiko')) return 'Yamiko';
     if (host.includes('mangahub')) return 'MangaHub';
-    if (host.includes('mangashi')) return 'MangaShi';
+    if (host.includes('mangashi') || host.includes('manga-shi')) return 'MangaShi';
     return fallback || host;
   } catch (_) {
     return fallback || 'Источник';
@@ -3288,7 +3304,7 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     || $('title').first().text()
   );
   const title = rawTitle
-    .replace(/\s*[|—–-].*(ямико|yamiko|мангахаб|mangahub|mangashi|мангаши|читать манхву|читать мангу|онлайн).*$/i, '')
+    .replace(/\s*[|—–-].*(ямико|yamiko|мангахаб|mangahub|mangashi|manga-shi|мангаши|читать манхву|читать мангу|онлайн).*$/i, '')
     .trim();
   if (!title || title.length < 2) return null;
 
@@ -3433,7 +3449,7 @@ async function mangaHubExpandChapterList(item, options = {}) {
   if (!item) return item;
   if (!Array.isArray(item.chapters)) item.chapters = [];
   const host = (() => { try { return new URL(item.sourceUrl).hostname.toLowerCase(); } catch (_) { return ''; } })();
-  if (!host.includes('yamiko') && !host.includes('mangashi') && !host.includes('mangahub')) return item;
+  if (!host.includes('yamiko') && !host.includes('mangashi') && !host.includes('manga-shi') && !host.includes('mangahub')) return item;
 
   const knownTotal = Number(item.totalChapters) || 0;
   const target = Math.min(2000, knownTotal > 0 ? Math.max(item.chapters.length, knownTotal) : 1000);
@@ -4159,10 +4175,27 @@ async function mangaHubResolveOrCreateManga(parsedManga, chaptersCount) {
   });
 
   let existing = null;
-  for (const row of allMangas) {
-    if (ymNormalizeMangaTitleKey(row.title) === normKey) {
-      existing = row;
-      break;
+  const requestedMangaId = String(parsedManga.targetMangaId || '').trim();
+  if (requestedMangaId) {
+    existing = allMangas.find((row) => String(row.id) === requestedMangaId) || null;
+  }
+  if (!existing && normKey) {
+    existing = allMangas.find((row) => ymNormalizeMangaTitleKey(row.title) === normKey) || null;
+  }
+  // Поддержка двуязычных заголовков вида «Второй брак императрицы / Second marriage of the Empress»
+  if (!existing && parsedManga.title) {
+    const titleParts = String(parsedManga.title)
+      .split(/[\/|—–]+/)
+      .map((p) => ymNormalizeMangaTitleKey(p))
+      .filter((p) => p.length >= 4);
+    if (titleParts.length > 0) {
+      existing = allMangas.find((row) => {
+        const rowParts = String(row.title || '')
+          .split(/[\/|—–]+/)
+          .map((p) => ymNormalizeMangaTitleKey(p))
+          .filter((p) => p.length >= 4);
+        return rowParts.some((rp) => titleParts.includes(rp));
+      }) || null;
     }
   }
 
@@ -4332,8 +4365,22 @@ async function mangaHubEnqueueDownloadJob(item, options = {}) {
   let parsedMeta = null;
   if (!isAutoUpdate) {
     try {
-      const fetched = await mangaHubFetchHtml(sourceUrl);
+      let fetched = await mangaHubFetchHtml(sourceUrl);
       parsedMeta = mangaHubExtractMangaFromPage(fetched.html, fetched.url, sourceName);
+      if ((!parsedMeta || !parsedMeta.chapters || parsedMeta.chapters.length === 0) && !fetched.viaBrowserProxy && BROWSER_PROXY_URL) {
+        try {
+          console.warn(`[BrowserProxy Fallback][Title Enqueue] На ${sourceUrl} не найдены главы напрямую -> пробуем Playwright`);
+          const proxied = await fetchHtmlViaBrowserProxy(sourceUrl, { scroll: true, priority: 10 });
+          if (proxied && proxied.html) {
+            const p2 = mangaHubExtractMangaFromPage(proxied.html, proxied.url || sourceUrl, sourceName);
+            if (p2 && (!parsedMeta || (p2.chapters?.length || 0) > (parsedMeta.chapters?.length || 0))) {
+              parsedMeta = p2;
+            }
+          }
+        } catch (pxErr) {
+          console.warn(`[BrowserProxy Fallback][Title Enqueue] ошибка:`, pxErr.message || pxErr);
+        }
+      }
     } catch (metaErr) {
       console.warn(`[MangaHub Enqueue Meta] ${sourceUrl}:`, metaErr.message || metaErr);
     }
@@ -4355,6 +4402,7 @@ async function mangaHubEnqueueDownloadJob(item, options = {}) {
   let createdManga = null;
   try {
     createdManga = await mangaHubResolveOrCreateManga({
+      targetMangaId: item?.mangaId || item?.manga_id || '',
       title,
       author: parsedMeta?.author || item?.author || sourceName,
       cover: coverRaw,
@@ -4473,7 +4521,7 @@ function mangaHubBuildSequentialChapterUrl(sourceUrl, prevChapterUrl, targetNum)
     }
   }
   // Для mangashi.org стандартный шаблон глав: /manga/<slug>/glava-<N>
-  if (sourceUrl && /mangashi\.org/i.test(sourceUrl)) {
+  if (sourceUrl && /manga-?shi\.org/i.test(sourceUrl)) {
     const prefix = mangaHubGetMangaPathPrefix(sourceUrl);
     if (prefix) {
       const cand = `${prefix}/glava-${targetNum}`;
@@ -4546,7 +4594,7 @@ async function mangaHubFetchPaginatedChaptersForTarget(parsedManga, chaptersByNu
       addPageUrl(`${baseNoQuery}?page=${estPage}`);
       if (estPage > 1) addPageUrl(`${baseNoQuery}?page=${estPage - 1}`);
       if (estPage < maxP) addPageUrl(`${baseNoQuery}?page=${estPage + 1}`);
-    } else if (host.includes('mangashi') || host.includes('mangahub')) {
+    } else if (host.includes('mangashi') || host.includes('manga-shi') || host.includes('mangahub')) {
       for (let p = 2; p <= 5; p++) {
         addPageUrl(`${baseNoQuery}?page=${p}`);
       }
@@ -4886,7 +4934,22 @@ async function mangaHubRunSingleDownloadJob(job, assignedBot = null) {
     // 1. Загружаем страницу манги и обновляем метаданные профиля
     const fetched = await mangaHubFetchHtml(job.source_url);
     let parsed = mangaHubExtractMangaFromPage(fetched.html, fetched.url, job.source_name || mangaHubDetectSourceName(fetched.url));
+    if ((!parsed || !parsed.chapters || parsed.chapters.length === 0) && !fetched.viaBrowserProxy && BROWSER_PROXY_URL) {
+      try {
+        console.warn(`[BrowserProxy Fallback][Title Job] На ${job.source_url} не найдены главы напрямую -> рендерим через Playwright`);
+        const proxied = await fetchHtmlViaBrowserProxy(job.source_url, { scroll: true, priority: 10 });
+        if (proxied && proxied.html) {
+          const p2 = mangaHubExtractMangaFromPage(proxied.html, proxied.url || job.source_url, job.source_name || mangaHubDetectSourceName(proxied.url || job.source_url));
+          if (p2 && (!parsed || (p2.chapters?.length || 0) > (parsed.chapters?.length || 0))) {
+            parsed = p2;
+          }
+        }
+      } catch (pxErr) {
+        console.warn(`[BrowserProxy Fallback][Title Job] ошибка:`, pxErr.message || pxErr);
+      }
+    }
     if (!parsed) throw new Error('Не удалось распознать карточку манги на странице источника');
+    if (job.manga_id) parsed.targetMangaId = job.manga_id;
 
     parsed = await mangaHubExpandChapterList(parsed, { maxChapterPages: 6 });
     const rawChapters = Array.isArray(parsed.chapters) ? parsed.chapters : [];
