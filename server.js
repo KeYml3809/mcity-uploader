@@ -39,6 +39,87 @@ const SUPABASE_GATEWAY_KEY = String(
 const WORKER_SECRET = String(process.env.WORKER_SECRET || '').trim();
 const REQUEST_TIMEOUT_MS = Math.max(1000, Number(process.env.FETCH_TIMEOUT_MS || 15000) || 15000);
 
+// --- Запасной Playwright Browser Proxy (обход Cloudflare / SPA) с приоритетом для ботов по ссылкам (#4-#5-#6) ---
+const BROWSER_PROXY_URL = String(process.env.BROWSER_PROXY_URL || '').trim().replace(/\/+$/, '');
+const BROWSER_PROXY_SECRET = String(process.env.BROWSER_PROXY_SECRET || '').trim();
+const BROWSER_PROXY_MAX_CONCURRENCY = Math.max(1, Math.min(3, Number(process.env.BROWSER_PROXY_MAX_CONCURRENCY || 2) || 2));
+
+let browserProxyActive = 0;
+const browserProxyQueue = []; // { priority, fn, resolve, reject }
+
+function runWithBrowserProxyPriority(priority, taskFn) {
+  return new Promise((resolve, reject) => {
+    browserProxyQueue.push({ priority: Number(priority) || 0, fn: taskFn, resolve, reject });
+    // Боты по ссылкам (priority >= 10) всегда идут впереди автоимпорта (priority = 1)
+    browserProxyQueue.sort((a, b) => b.priority - a.priority);
+    drainBrowserProxyQueue();
+  });
+}
+
+function drainBrowserProxyQueue() {
+  while (browserProxyActive < BROWSER_PROXY_MAX_CONCURRENCY && browserProxyQueue.length > 0) {
+    const next = browserProxyQueue.shift();
+    browserProxyActive++;
+    Promise.resolve()
+      .then(() => next.fn())
+      .then(next.resolve, next.reject)
+      .finally(() => {
+        browserProxyActive = Math.max(0, browserProxyActive - 1);
+        drainBrowserProxyQueue();
+      });
+  }
+}
+
+function isCloudflareOrAntiBotHtml(html) {
+  const s = String(html || '');
+  if (!s || s.length < 180) return false;
+  const sample = s.slice(0, 6000);
+  return (
+    /<title[^>]*>[^<]*(?:just a moment|attention required|checking your browser|ddos-guard|access denied|cloudflare|подождите)/i.test(sample) ||
+    /cf-browser-verification|challenge-platform|__cf_chl_|turnstile|ddos-guard/i.test(sample)
+  );
+}
+
+async function fetchHtmlViaBrowserProxy(targetUrl, { scroll = false, priority = 10 } = {}) {
+  if (!BROWSER_PROXY_URL) return null;
+  return runWithBrowserProxyPriority(priority, async () => {
+    const headers = { 'Content-Type': 'application/json' };
+    if (BROWSER_PROXY_SECRET) headers['X-Proxy-Secret'] = BROWSER_PROXY_SECRET;
+    const res = await fetchWithTimeout(`${BROWSER_PROXY_URL}/api/render-html`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ url: targetUrl, scroll: Boolean(scroll) }),
+    }, 65000);
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || !data.html) {
+      throw new Error(data?.error || `BrowserProxy render-html HTTP ${res.status}`);
+    }
+    return { html: String(data.html), url: String(data.url || targetUrl), title: String(data.title || '') };
+  });
+}
+
+async function extractChapterPagesViaBrowserProxy(targetUrl, { priority = 10 } = {}) {
+  if (!BROWSER_PROXY_URL) return null;
+  return runWithBrowserProxyPriority(priority, async () => {
+    const headers = { 'Content-Type': 'application/json' };
+    if (BROWSER_PROXY_SECRET) headers['X-Proxy-Secret'] = BROWSER_PROXY_SECRET;
+    const res = await fetchWithTimeout(`${BROWSER_PROXY_URL}/api/import-chapter`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ url: targetUrl }),
+    }, 75000);
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || !Array.isArray(data.pages)) {
+      throw new Error(data?.error || `BrowserProxy import-chapter HTTP ${res.status}`);
+    }
+    return {
+      pages: data.pages.filter(Boolean),
+      title: String(data.title || ''),
+      finalUrl: String(data.finalUrl || targetUrl),
+    };
+  });
+}
+
 async function fetchWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -67,6 +148,9 @@ app.get('/health', async (_req, res) => {
         ? Array.from(mangaHubJobBotMap.entries()).map(([jobId, botIndex]) => ({ jobId, botIndex }))
         : [],
       batchChapters: typeof MANGA_HUB_BATCH_CHAPTERS !== 'undefined' ? MANGA_HUB_BATCH_CHAPTERS : 50,
+      browserProxyConfigured: Boolean(BROWSER_PROXY_URL),
+      browserProxyActive,
+      browserProxyQueued: browserProxyQueue.length,
       unavailableBots: Array.from(tgUnavailableBots.entries())
         .filter(([, info]) => info.retryAt > Date.now())
         .map(([botIndex, info]) => ({ botIndex, reason: info.reason })),
@@ -1490,32 +1574,56 @@ function noteHostRateLimit429(host, retryAfterHeader, attempt) {
 
 async function ymFetchHtml(url, referer = 'https://yamiko.me/') {
   let lastStatus = 0;
+  let lastErrMsg = '';
   for (let attempt = 0; attempt < 4; attempt++) {
     const host = await acquireHostHtmlSlot(url);
-    const res = await fetchWithTimeout(url, {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-        'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
-        'Referer': referer,
-      },
-    }, REQUEST_TIMEOUT_MS);
-    if (res.status === 429 || res.status === 503) {
-      lastStatus = res.status;
-      const waitMs = noteHostRateLimit429(host, res.headers.get('retry-after'), attempt);
-      console.warn(`[RateLimit ${res.status}] ${host}: пауза ${Math.round(waitMs / 1000)}с (попытка ${attempt + 1}/3)`);
-      if (attempt < 3) {
-        await ymSleep(waitMs);
+    try {
+      const res = await fetchWithTimeout(url, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+          'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
+          'Referer': referer,
+        },
+      }, REQUEST_TIMEOUT_MS);
+      if (res.status === 429 || res.status === 503) {
+        lastStatus = res.status;
+        const waitMs = noteHostRateLimit429(host, res.headers.get('retry-after'), attempt);
+        console.warn(`[RateLimit ${res.status}] ${host}: пауза ${Math.round(waitMs / 1000)}с (попытка ${attempt + 1}/3)`);
+        if (attempt < 3) {
+          await ymSleep(waitMs);
+          continue;
+        }
+      }
+      if (res.status === 403 || res.status === 520 || res.status === 521 || res.status === 522 || res.status === 525) {
+        lastStatus = res.status;
+        break;
+      }
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} при запросе ${url}`);
+      }
+      const html = await res.text();
+      if (isCloudflareOrAntiBotHtml(html)) {
+        lastStatus = 403;
+        lastErrMsg = 'Обнаружена защита Cloudflare/антибот';
+        break;
+      }
+      return html;
+    } catch (err) {
+      lastErrMsg = err.message || String(err);
+      if (attempt < 2) {
+        await ymSleep(1200);
         continue;
       }
     }
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} при запросе ${url}`);
-    }
-    return res.text();
   }
-  throw new Error(`HTTP ${lastStatus || 429} при запросе ${url}`);
+  if (BROWSER_PROXY_URL) {
+    console.warn(`[BrowserProxy Fallback][Auto] ymFetchHtml -> ${url} (${lastErrMsg || 'HTTP ' + lastStatus})`);
+    const proxied = await fetchHtmlViaBrowserProxy(url, { scroll: false, priority: 1 });
+    if (proxied && proxied.html) return proxied.html;
+  }
+  throw new Error(lastErrMsg || `HTTP ${lastStatus || 429} при запросе ${url}`);
 }
 
 async function ymDiscoverMangaUrls(startUrl, maxCatalogPages = 1, maxMangas = 20, excludeUrls = new Set()) {
@@ -2299,7 +2407,22 @@ async function ymParseChapterImages(chapterUrl, excludeCoverUrl = '') {
     }
   }
 
-  return ymSortChapterPageUrls(ymFilterDominantPagePrefix(images));
+  let sorted = ymSortChapterPageUrls(ymFilterDominantPagePrefix(images));
+  if (sorted.length <= 2 && BROWSER_PROXY_URL) {
+    try {
+      console.warn(`[BrowserProxy Fallback][Auto] ymParseChapterImages -> ${chapterUrl} (обычный парсер нашёл ${sorted.length} стр.)`);
+      const proxied = await extractChapterPagesViaBrowserProxy(chapterUrl, { priority: 1 });
+      if (proxied && Array.isArray(proxied.pages) && proxied.pages.length > sorted.length) {
+        const filtered = proxied.pages.filter((u) => !shouldSkipUrl(u));
+        if (filtered.length > sorted.length) {
+          sorted = ymSortChapterPageUrls(ymFilterDominantPagePrefix(filtered));
+        }
+      }
+    } catch (pxErr) {
+      console.warn(`[BrowserProxy Fallback][Auto] ошибка на ${chapterUrl}:`, pxErr.message || pxErr);
+    }
+  }
+  return sorted;
 }
 
 function ymIsBrokenOrExternalCover(coverVal) {
@@ -3032,11 +3155,15 @@ function mangaHubLooksLikeChapter(label, href) {
     || /\/(?:chapter|chapters|ch|glava|read|reader|episode)[\/_-]/i.test(href || '');
 }
 
-async function mangaHubFetchHtml(rawUrl, referer = '') {
+async function mangaHubFetchHtml(rawUrl, referer = '', options = {}) {
   const initialSafe = mangaHubSafeUrl(rawUrl);
   if (!initialSafe) throw new Error('Источник не входит в список разрешённых доменов (mangashi.org, mangahub.ru, yamiko.me)');
 
+  const proxyPriority = Number(options.priority ?? 10);
   let lastStatus = 0;
+  let lastErrMsg = '';
+  let lastUrl = initialSafe;
+
   for (let attempt = 0; attempt < 4; attempt++) {
     let current = initialSafe;
     const host = await acquireHostHtmlSlot(current);
@@ -3065,6 +3192,7 @@ async function mangaHubFetchHtml(rawUrl, referer = '') {
         }
         break;
       }
+      lastUrl = current;
 
       if (response && (response.status === 429 || response.status === 503)) {
         lastStatus = response.status;
@@ -3077,6 +3205,12 @@ async function mangaHubFetchHtml(rawUrl, referer = '') {
         }
       }
 
+      if (response && [403, 520, 521, 522, 523, 524, 525].includes(response.status)) {
+        lastStatus = response.status;
+        lastErrMsg = `Защита источника HTTP ${response.status}`;
+        break;
+      }
+
       if (!response || !response.ok) throw new Error(`Источник ответил HTTP ${response ? response.status : 'ошибка'}`);
       const contentType = String(response.headers.get('content-type') || '').toLowerCase();
       if (contentType && !contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
@@ -3084,12 +3218,35 @@ async function mangaHubFetchHtml(rawUrl, referer = '') {
       }
       const html = await response.text();
       if (html.length > 6 * 1024 * 1024) throw new Error('Страница слишком большая для сканирования');
+      if (isCloudflareOrAntiBotHtml(html)) {
+        lastStatus = 403;
+        lastErrMsg = 'Обнаружена защита Cloudflare/антибот';
+        break;
+      }
       return { html, url: current };
+    } catch (err) {
+      lastErrMsg = err.message || String(err);
+      if (/посторонний домен|слишком большая/i.test(lastErrMsg)) {
+        throw err;
+      }
+      if (attempt < 2) {
+        clearTimeout(timer);
+        await ymSleep(1000);
+        continue;
+      }
     } finally {
       clearTimeout(timer);
     }
   }
-  throw new Error(`Источник ответил HTTP ${lastStatus || 429}`);
+
+  if (BROWSER_PROXY_URL) {
+    console.warn(`[BrowserProxy Fallback][LinkBot P=${proxyPriority}] mangaHubFetchHtml -> ${lastUrl} (${lastErrMsg || 'HTTP ' + lastStatus})`);
+    const proxied = await fetchHtmlViaBrowserProxy(lastUrl, { scroll: Boolean(options.scroll), priority: proxyPriority });
+    if (proxied && proxied.html) {
+      return { html: proxied.html, url: proxied.url || lastUrl, viaBrowserProxy: true };
+    }
+  }
+  throw new Error(lastErrMsg || `Источник ответил HTTP ${lastStatus || 429}`);
 }
 
 function mangaHubParseStatus(text) {
@@ -3392,10 +3549,22 @@ async function mangaHubExpandChapterList(item, options = {}) {
 }
 
 // Извлечение реальных URL страниц главы для mangashi.org, mangahub.ru, yamiko.me
-async function mangaHubExtractChapterPageImages(chapterUrl, excludeCoverUrl = '', prefetched = null) {
-  const { html, url: finalUrl } = (prefetched && prefetched.html)
-    ? { html: prefetched.html, url: prefetched.finalUrl || chapterUrl }
-    : await mangaHubFetchHtml(chapterUrl, chapterUrl);
+async function mangaHubExtractChapterPageImages(chapterUrl, excludeCoverUrl = '', prefetched = null, options = {}) {
+  const proxyPriority = Number(options.priority ?? 10);
+  let html = '';
+  let finalUrl = chapterUrl;
+  let fetchFailed = false;
+  try {
+    const resObj = (prefetched && prefetched.html)
+      ? { html: prefetched.html, url: prefetched.finalUrl || chapterUrl }
+      : await mangaHubFetchHtml(chapterUrl, chapterUrl, { priority: proxyPriority });
+    html = resObj.html || '';
+    finalUrl = resObj.url || chapterUrl;
+  } catch (fetchErr) {
+    fetchFailed = true;
+    if (!BROWSER_PROXY_URL) throw fetchErr;
+    console.warn(`[BrowserProxy Fallback][LinkBot] Прямой fetch главы не удался (${fetchErr.message || fetchErr}) -> пробуем Playwright: ${chapterUrl}`);
+  }
   const $ = cheerio.load(html);
 
   const excludedNoQuery = new Set();
@@ -3477,7 +3646,25 @@ async function mangaHubExtractChapterPageImages(chapterUrl, excludeCoverUrl = ''
       images.push(abs);
     }
   }
-  return ymSortChapterPageUrls(ymFilterDominantPagePrefix(images));
+  let sorted = ymSortChapterPageUrls(ymFilterDominantPagePrefix(images));
+
+  // Если сайт защищён Cloudflare/SPA (прямой запрос упал или найдено <= 2 стр.), автоматически идём через Browser Proxy (приоритет для ботов по ссылкам!)
+  if ((fetchFailed || sorted.length <= 2) && BROWSER_PROXY_URL) {
+    try {
+      console.warn(`[BrowserProxy Fallback][LinkBot P=${proxyPriority}] extractChapterPages -> ${chapterUrl} (обычно найдено: ${sorted.length})`);
+      const proxied = await extractChapterPagesViaBrowserProxy(chapterUrl, { priority: proxyPriority });
+      if (proxied && Array.isArray(proxied.pages) && proxied.pages.length > sorted.length) {
+        const filtered = proxied.pages.filter((u) => !shouldSkipUrl(u));
+        if (filtered.length > sorted.length) {
+          sorted = ymSortChapterPageUrls(ymFilterDominantPagePrefix(filtered));
+        }
+      }
+    } catch (pxErr) {
+      console.warn(`[BrowserProxy Fallback][LinkBot] ошибка Playwright на ${chapterUrl}:`, pxErr.message || pxErr);
+      if (fetchFailed && !sorted.length) throw pxErr;
+    }
+  }
+  return sorted;
 }
 
 // Зеркалирование обложки или страницы в Telegram (через общую функцию ymMirrorImage)
@@ -4869,11 +5056,12 @@ async function mangaHubRunSingleDownloadJob(job, assignedBot = null) {
         continue;
       }
 
+      const labelWithBot = botInfo ? `[Бот #${botInfo.botIndex}] ${chTitle}` : chTitle;
       await pool.query(
         `UPDATE public.manga_hub_download_jobs
          SET current_chapter_label = $2, current_page = 0, total_pages = 0, updated_at = NOW()
          WHERE id = $1`,
-        [job.id, chTitle]
+        [job.id, labelWithBot]
       );
 
       try {
@@ -5766,6 +5954,9 @@ app.get('/api/manga-hub/debug', async (req, res) => {
       linkDownloadBots: getLinkDownloadBots().map((b) => b.botIndex),
       linkBotAssignments: Array.from(mangaHubJobBotMap.entries()).map(([jobId, botIndex]) => ({ jobId, botIndex })),
       batchChapters: MANGA_HUB_BATCH_CHAPTERS,
+      browserProxyConfigured: Boolean(BROWSER_PROXY_URL),
+      browserProxyActive,
+      browserProxyQueued: browserProxyQueue.length,
       workerActive: mangaHubDownloadWorkerActive,
       activeJobIds: Array.from(mangaHubActiveJobIds),
       autoSyncRunning: mangaHubAutoSyncRunning,
@@ -5939,6 +6130,7 @@ async function mangaHubFetchExternal(rawUrl, extraHeaders = {}) {
   if (!safeUrl) throw new Error('Некорректный или запрещённый URL');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 24000);
+  let directErr = null;
   try {
     const res = await fetch(safeUrl, {
       signal: controller.signal,
@@ -5949,25 +6141,46 @@ async function mangaHubFetchExternal(rawUrl, extraHeaders = {}) {
         ...extraHeaders,
       },
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status} при запросе ${safeUrl}`);
-    const contentType = String(res.headers.get('content-type') || '').toLowerCase();
-    const buf = Buffer.from(await res.arrayBuffer());
-    let text = '';
-    const headLatin = buf.subarray(0, 2048).toString('latin1').toLowerCase();
-    const isCp1251 = /windows-1251|cp1251/i.test(contentType) || /charset=["']?\s*(?:windows-1251|cp1251)/i.test(headLatin);
-    if (isCp1251) {
-      try {
-        text = new TextDecoder('windows-1251').decode(buf);
-      } catch (_) {
+    if (!res.ok) {
+      directErr = new Error(`HTTP ${res.status} при запросе ${safeUrl}`);
+    } else {
+      const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+      const buf = Buffer.from(await res.arrayBuffer());
+      let text = '';
+      const headLatin = buf.subarray(0, 2048).toString('latin1').toLowerCase();
+      const isCp1251 = /windows-1251|cp1251/i.test(contentType) || /charset=["']?\s*(?:windows-1251|cp1251)/i.test(headLatin);
+      if (isCp1251) {
+        try {
+          text = new TextDecoder('windows-1251').decode(buf);
+        } catch (_) {
+          text = buf.toString('utf8');
+        }
+      } else {
         text = buf.toString('utf8');
       }
-    } else {
-      text = buf.toString('utf8');
+      if (!isCloudflareOrAntiBotHtml(text)) {
+        return { text, contentType, url: res.url || safeUrl };
+      }
+      directErr = new Error('Обнаружена защита Cloudflare/антибот');
     }
-    return { text, contentType, url: res.url || safeUrl };
+  } catch (err) {
+    directErr = err;
   } finally {
     clearTimeout(timer);
   }
+
+  if (BROWSER_PROXY_URL) {
+    try {
+      console.warn(`[BrowserProxy Fallback][External P=10] ${safeUrl} (${directErr?.message || 'blocked'})`);
+      const proxied = await fetchHtmlViaBrowserProxy(safeUrl, { scroll: false, priority: 10 });
+      if (proxied && proxied.html) {
+        return { text: proxied.html, contentType: 'text/html', url: proxied.url || safeUrl };
+      }
+    } catch (pxErr) {
+      console.warn(`[BrowserProxy Fallback][External] ошибка:`, pxErr.message || pxErr);
+    }
+  }
+  throw directErr || new Error(`Не удалось загрузить ${safeUrl}`);
 }
 
 function vkUnwrapAwayUrl(rawHref) {
@@ -6179,7 +6392,21 @@ async function mangaHubExtractMiniAppOrGeneric(rawUrl, initData = '') {
     });
   });
 
-  return { kind: 'html', title, cover, status, genres, tags, pages, chapters, finalUrl };
+  let finalPagesList = pages;
+  let finalTitleText = title;
+  if (finalPagesList.length <= 2 && chapters.length === 0 && BROWSER_PROXY_URL) {
+    try {
+      console.warn(`[BrowserProxy Fallback][MiniApp P=10] ${finalUrl} (обычно найдено ${finalPagesList.length} стр.)`);
+      const proxied = await extractChapterPagesViaBrowserProxy(finalUrl, { priority: 10 });
+      if (proxied && Array.isArray(proxied.pages) && proxied.pages.length > finalPagesList.length) {
+        finalPagesList = proxied.pages;
+        if (!finalTitleText && proxied.title) finalTitleText = proxied.title;
+      }
+    } catch (pxErr) {
+      console.warn(`[BrowserProxy Fallback][MiniApp] ошибка:`, pxErr.message || pxErr);
+    }
+  }
+  return { kind: 'html', title: finalTitleText, cover, status, genres, tags, pages: finalPagesList, chapters, finalUrl };
 }
 
 async function mangaHubRunSocialImport({
@@ -6243,7 +6470,7 @@ async function mangaHubRunSocialImport({
       cleanImgs,
       (i) => `${targetManga.id}_s${chSeq}_p${i + 1}`,
       refererUrl,
-      { pauseMs: 180 }
+      { preferLinkBots: true, pauseMs: 160 }
     );
     if (!storedPages.length) throw new Error('Не удалось загрузить страницы в Telegram');
     const cleanTitle = mangaHubCleanChapterTitle(chTitle, chSeq);
@@ -7284,7 +7511,7 @@ async function mangaHubImportSelectedSocialItem(item, options = {}) {
         rawImgs,
         (p) => `${targetManga.id}_sc${seq}_p${p + 1}`,
         refUrl,
-        { pauseMs: 180 }
+        { preferLinkBots: true, pauseMs: 160 }
       );
 
       if (!storedPages.length) {
@@ -7532,5 +7759,5 @@ if (yamikoAutoImportFlag === 'true' || yamikoAutoImportFlag === '1' || yamikoAut
 }
 
 app.listen(PORT, () => {
-  console.log(`[Server 2 Uploader] Listening on port ${PORT} | Active TG bots: ${TG_ACTIVE_BOTS.length} (${TG_ACTIVE_BOTS.map(b => '#' + b.botIndex).join(', ') || 'none'})`);
+  console.log(`[Server 2 Uploader] Listening on port ${PORT} | Active TG bots: ${TG_ACTIVE_BOTS.length} (${TG_ACTIVE_BOTS.map(b => '#' + b.botIndex).join(', ') || 'none'}) | BrowserProxy: ${BROWSER_PROXY_URL || 'not configured'}`);
 });
