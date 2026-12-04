@@ -2073,15 +2073,30 @@ async function ymParseMangaPage(mangaUrl) {
   }
   author = author || 'Yamiko';
 
+  const isYamikoHost = /yamiko\.me/i.test(mangaUrl);
   const chaptersByKey = new Map();
   $('a[href*="/chapter/"]').each((_, el) => {
     const href = $(el).attr('href');
     const absUrl = ymToAbsUrl(mangaUrl, href);
     if (!absUrl || !absUrl.includes('/chapter/')) return;
+    if (!mangaHubIsSameMangaChapterUrl(absUrl, mangaUrl)) return;
 
     const label = $(el).text().trim().replace(/\s+/g, ' ');
-    const num = ymParseChapterNumber(label) ?? ymParseChapterNumber(absUrl);
-    if (num === null && ymIsServiceChapterLinkText(label)) return;
+    const isFirstChapterBtn = /читать с (?:первой|1-?й) главы|начать чтение|^читать$/i.test(label);
+    if (!isFirstChapterBtn && ymIsServiceChapterLinkText(label)) return;
+
+    let num = null;
+    if (isFirstChapterBtn) {
+      num = 1;
+    } else {
+      num = ymParseExplicitChapterNumber(label) ?? ymParseChapterNumber(label);
+      if (num === null && !isYamikoHost) {
+        num = ymParseChapterNumber(absUrl);
+      }
+    }
+    if (num !== null && (!Number.isFinite(num) || num > 5000)) {
+      num = null;
+    }
 
     const normTitle = ymNormalizeChapterTitleKey(label);
     const dedupKey = num !== null ? `num:${num}` : `title:${normTitle || absUrl}`;
@@ -2091,7 +2106,7 @@ async function ymParseMangaPage(mangaUrl) {
         url: absUrl,
         num,
         normTitle,
-        title: label || (num !== null ? `Глава ${num}` : 'Глава'),
+        title: (isFirstChapterBtn ? 'Глава 1' : label) || (num !== null ? `Глава ${num}` : 'Глава'),
       });
     }
   });
@@ -2119,6 +2134,17 @@ async function ymParseMangaPage(mangaUrl) {
     })
     .map(({ _rawIdx, ...rest }) => rest);
 
+  const pageTitleText = ($('title').first().text() || $('meta[property="og:title"]').attr('content') || '').replace(/\s+/g, ' ').trim();
+  const titleChapMatch = pageTitleText.match(/(?:^|[,\s—–|-])(\d{1,5})\s*глав(?:а|ы)?(?:\s|[|,—–-]|$)/i);
+  const titleChaptersCount = titleChapMatch ? Number(titleChapMatch[1]) : 0;
+  const maxParsedChNum = chapters.reduce((m, c) => (c.num != null && c.num <= 5000 ? Math.max(m, Math.ceil(c.num)) : m), 0);
+  const totalChapters = Math.max(
+    chapters.length,
+    maxParsedChNum,
+    titleChaptersCount > 0 && titleChaptersCount <= 5000 ? titleChaptersCount : 0,
+    embedded.totalChapters > 0 && embedded.totalChapters <= 5000 ? embedded.totalChapters : 0
+  );
+
   const slugPart = new URL(mangaUrl).pathname.replace(/^\/+|\/+$/g, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
   const candidateId = `ym_${slugPart || crypto.createHash('md5').update(mangaUrl).digest('hex').slice(0, 10)}`;
 
@@ -2132,6 +2158,7 @@ async function ymParseMangaPage(mangaUrl) {
       description,
       genres,
       tags: tags.length > 0 ? tags : (genres.length > 0 ? genres : ['Yamiko']),
+      totalChapters,
       sourceUrl: mangaUrl,
     },
     chapters,
@@ -2836,21 +2863,52 @@ async function runYamikoImport({
           for (const ch of chapters) {
             if (ch && ch.num != null && Number.isFinite(Number(ch.num))) {
               const n = Math.floor(Number(ch.num));
-              if (n >= 1 && !ymChaptersByNum.has(n)) {
+              if (n >= 0 && n <= 5000 && !ymChaptersByNum.has(n)) {
                 ymChaptersByNum.set(n, { chapter: ch.title || `Глава ${n}`, chapterNumber: n, chapterUrl: ch.url });
               }
             }
           }
+          try {
+            const savedLinksRes = await pool.query(
+              'SELECT chapter_number, chapter_label, chapter_url FROM public.manga_hub_chapter_links WHERE manga_id = $1 AND chapter_number IS NOT NULL',
+              [String(mangaId)]
+            );
+            for (const lr of savedLinksRes.rows) {
+              const ln = Math.floor(Number(lr.chapter_number));
+              if (ln >= 0 && ln <= 5000 && lr.chapter_url && !ymChaptersByNum.has(ln)) {
+                ymChaptersByNum.set(ln, {
+                  chapter: lr.chapter_label || `Глава ${ln}`,
+                  chapterNumber: ln,
+                  chapterUrl: lr.chapter_url,
+                });
+              }
+            }
+          } catch (_) {}
+
+          const highestFound = Array.from(ymChaptersByNum.keys()).reduce((m, n) => Math.max(m, n), 0);
+          const remoteTotal = Math.max(
+            Number(manga.totalChapters || 0) <= 5000 ? Number(manga.totalChapters || 0) : 0,
+            highestFound
+          );
           const parsedPseudoManga = {
             sourceUrl: mangaUrl,
             source: 'Yamiko',
             cover: manga.coverRaw || '',
+            totalChapters: remoteTotal,
           };
-          const highestFound = Array.from(ymChaptersByNum.keys()).reduce((m, n) => Math.max(m, n), 0);
-          const maxExpected = Math.max(highestFound, idx.maxSeq + limitChapters, 1);
-          let prevChapUrl = ymChaptersByNum.get(1)?.chapterUrl || null;
+          const sortedFoundNums = Array.from(ymChaptersByNum.keys()).sort((a, b) => a - b);
+          const minFoundNum = sortedFoundNums.length > 0 ? sortedFoundNums[0] : 1;
+          let startNum = 1;
+          if (ymChaptersByNum.has(0) && !idx.existingChapterPagesMap.has('num:0')) {
+            startNum = 0;
+          } else if (idx.maxSeq === 0 && !ymChaptersByNum.has(1) && minFoundNum > 1 && minFoundNum <= 30 && remoteTotal <= 30) {
+            startNum = minFoundNum;
+          }
+          const maxExpected = Math.max(remoteTotal, idx.maxSeq + limitChapters, startNum, 1);
+          let prevChapUrl = ymChaptersByNum.get(startNum)?.chapterUrl || ymChaptersByNum.get(1)?.chapterUrl || null;
+          let skippedForManga = 0;
 
-          for (let expectedNum = 1; expectedNum <= maxExpected && savedForManga < limitChapters; expectedNum++) {
+          for (let expectedNum = startNum; expectedNum <= maxExpected && savedForManga < limitChapters; expectedNum++) {
             if (shouldSkipCurrentManga(botNum, mangaUrl)) {
               console.log(`[Yamiko Bot #${botNum}] Пропуск «${mangaRow.title}» — переход к следующему тайтлу`);
               yamikoSkipBots.delete(botNum);
@@ -2860,6 +2918,7 @@ async function runYamikoImport({
             const existingChap = idx.existingChapterPagesMap.get(`num:${expectedNum}`) || null;
             if (existingChap && existingChap.pagesCount > 2) {
               summary.skippedDuplicateChapters += 1;
+              skippedForManga += 1;
               const knownRef = ymChaptersByNum.get(expectedNum);
               prevChapUrl = knownRef?.chapterUrl || mangaHubBuildSequentialChapterUrl(mangaUrl, prevChapUrl, expectedNum) || prevChapUrl;
               continue;
@@ -2879,10 +2938,12 @@ async function runYamikoImport({
             });
 
             try {
-              const targetChap = await mangaHubFindNextSequentialChapter(parsedPseudoManga, ymChaptersByNum, expectedNum, prevChapUrl, highestFound, mangaId);
+              const targetChap = await mangaHubFindNextSequentialChapter(parsedPseudoManga, ymChaptersByNum, expectedNum, prevChapUrl, remoteTotal, mangaId);
               if (!targetChap || !targetChap.chapterUrl) {
-                if (expectedNum <= highestFound) {
-                  summary.errors.push(`[Bot #${botNum}] «${mangaRow.title}»: остановлено на главе ${expectedNum}`);
+                const reasonMsg = `не найдена Глава ${expectedNum} (в БД уже ${skippedForManga}, на источнике ~${remoteTotal}, найдено ссылок=${ymChaptersByNum.size})`;
+                console.warn(`[Yamiko Bot #${botNum}] Пропуск «${mangaRow.title}»: ${reasonMsg}`);
+                if (expectedNum <= remoteTotal || savedForManga === 0) {
+                  summary.errors.push(`[Bot #${botNum}] «${mangaRow.title}»: ${reasonMsg}`);
                 }
                 break; // Личный сброс тайтла для бота — сразу переходит к следующему
               }
@@ -2921,6 +2982,12 @@ async function runYamikoImport({
               }
 
               await ymSaveAndSyncChapter(mangaId, mangaRow.title, expectedNum, resolvedTitle, storedPages);
+              await pool.query(
+                `INSERT INTO public.manga_hub_chapter_links (manga_id, chapter_key, chapter_label, chapter_number, source_name, source_url, chapter_url, last_seen_at)
+                 VALUES ($1, $2, $3, $4, 'Yamiko', $5, $6, NOW())
+                 ON CONFLICT (manga_id, chapter_key, chapter_url) DO UPDATE SET last_seen_at = NOW()`,
+                [String(mangaId), `n:${expectedNum}`, resolvedTitle, expectedNum, mangaUrl, targetChap.chapterUrl]
+              ).catch(() => {});
               idx.existingNumbers.add(expectedNum);
               idx.existingChapterPagesMap.set(`num:${expectedNum}`, {
                 chapterNumber: expectedNum,
