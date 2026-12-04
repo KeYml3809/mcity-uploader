@@ -1419,11 +1419,17 @@ function ymExtractChaptersFromEmbeddedJson(html, pageUrl) {
     const slugM = chunk.match(/"(?:slug|uuid|chapter_slug|chapterSlug|id|chapter_id|chapterId)"\s*:\s*"?([a-zA-Z0-9_-]{1,80})"?/i);
     const titleM = chunk.match(/"(?:title|name)"\s*:\s*"([^"]{1,100})"/i);
     let candUrl = '';
-    if (urlM && /(?:\/chapter|\/chapters|\/read|\/ch\/)/i.test(urlM[1])) {
+    if (urlM && /(?:\/chapter|\/chapters|\/read|\/ch\/|\/glava[-_])/i.test(urlM[1])) {
       candUrl = urlM[1];
     } else if (slugM && mangaPathPrefix) {
-      // Только внутри явного массива chapters / nextChapter / firstChapter
-      candUrl = `${mangaPathPrefix}/chapter/${slugM[1]}`;
+      // На mangashi.org / manga-shi.org и для слагов вида glava-10 путь идёт без /chapter/
+      const isMangaShi = /manga-?shi\.org/i.test(pageUrl);
+      const slugVal = String(slugM[1] || '').replace(/^\/+/, '');
+      if (isMangaShi || /^glava[-_]/i.test(slugVal)) {
+        candUrl = `${mangaPathPrefix}/${slugVal}`;
+      } else {
+        candUrl = `${mangaPathPrefix}/chapter/${slugVal}`;
+      }
     }
     if (candUrl) {
       addEntry(num, candUrl, titleM ? ymDecodeJsonString(titleM[1]) : `Глава ${num}`);
@@ -1600,6 +1606,11 @@ async function ymFetchHtml(url, referer = 'https://yamiko.me/') {
         lastStatus = res.status;
         break;
       }
+      if (res.status === 404 || res.status === 410) {
+        const notFoundErr = new Error(`HTTP ${res.status} при запросе ${url}`);
+        notFoundErr.noProxyFallback = true;
+        throw notFoundErr;
+      }
       if (!res.ok) {
         throw new Error(`HTTP ${res.status} при запросе ${url}`);
       }
@@ -1611,6 +1622,7 @@ async function ymFetchHtml(url, referer = 'https://yamiko.me/') {
       }
       return html;
     } catch (err) {
+      if (err && err.noProxyFallback) throw err;
       lastErrMsg = err.message || String(err);
       if (attempt < 2) {
         await ymSleep(1200);
@@ -3227,6 +3239,11 @@ async function mangaHubFetchHtml(rawUrl, referer = '', options = {}) {
         break;
       }
 
+      if (response && (response.status === 404 || response.status === 410)) {
+        const notFoundErr = new Error(`Источник ответил HTTP ${response.status}`);
+        notFoundErr.noProxyFallback = true;
+        throw notFoundErr;
+      }
       if (!response || !response.ok) throw new Error(`Источник ответил HTTP ${response ? response.status : 'ошибка'}`);
       const contentType = String(response.headers.get('content-type') || '').toLowerCase();
       if (contentType && !contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
@@ -3241,6 +3258,7 @@ async function mangaHubFetchHtml(rawUrl, referer = '', options = {}) {
       }
       return { html, url: current };
     } catch (err) {
+      if (err && err.noProxyFallback) throw err;
       lastErrMsg = err.message || String(err);
       if (/посторонний домен|слишком большая/i.test(lastErrMsg)) {
         throw err;
@@ -5413,6 +5431,17 @@ async function mangaHubAutoSyncTrackedMangas() {
 
         const fetched = await mangaHubFetchHtml(row.source_url);
         let parsed = mangaHubExtractMangaFromPage(fetched.html, fetched.url, row.source_name);
+        if ((!parsed || !parsed.chapters || parsed.chapters.length === 0) && !fetched.viaBrowserProxy && BROWSER_PROXY_URL) {
+          try {
+            const proxied = await fetchHtmlViaBrowserProxy(row.source_url, { scroll: true, priority: 10 });
+            if (proxied && proxied.html) {
+              const p2 = mangaHubExtractMangaFromPage(proxied.html, proxied.url || row.source_url, row.source_name);
+              if (p2 && (!parsed || (p2.chapters?.length || 0) > (parsed.chapters?.length || 0))) {
+                parsed = p2;
+              }
+            }
+          } catch (_) {}
+        }
         if (!parsed) continue;
         const remoteStatus = parsed.status || currentStatus || 'Онгоинг';
         const remoteCount = Math.max((Number(parsed.totalChapters || 0) <= 5000 ? Number(parsed.totalChapters || 0) : 0), (parsed.chapters || []).length);
