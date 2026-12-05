@@ -7736,6 +7736,189 @@ app.post('/api/manga-hub/social-import', async (req, res) => {
   }
 });
 
+// Маршрут проверки одной выбранной главы с сайтом-источником (при расхождении страниц — перезаписывает главу заново)
+app.post('/api/manga-hub/verify-chapter', async (req, res) => {
+  try {
+    await ensureMangaHubTables();
+    await ensureVkMangaAndChaptersSchema();
+
+    const body = req.body || {};
+    const mangaId = String(body.mangaId || body.manga_id || '').trim();
+    const chapterNumber = Math.max(0, Number(body.chapterNumber ?? body.chapter_number ?? 1));
+    const forceRewrite = Boolean(body.forceRewrite);
+
+    if (!mangaId) {
+      return res.status(400).json({ success: false, error: 'Не указан mangaId' });
+    }
+
+    const mangaRes = await pool.query('SELECT id, title, cover FROM public.mangas WHERE id::text = $1 LIMIT 1', [mangaId]);
+    const mangaRow = mangaRes.rows[0] || { id: mangaId, title: String(body.mangaTitle || 'Манга'), cover: '' };
+
+    const chapRes = await pool.query(
+      'SELECT id, chapter_number, title, pages, source_library FROM public.chapters WHERE manga_id::text = $1 AND chapter_number = $2 LIMIT 1',
+      [mangaId, chapterNumber]
+    );
+    const existingChap = chapRes.rows[0] || null;
+    let existingPages = existingChap?.pages || [];
+    if (typeof existingPages === 'string') {
+      try { existingPages = JSON.parse(existingPages); } catch { existingPages = []; }
+    }
+    if (!Array.isArray(existingPages)) existingPages = [];
+    const validExistingPages = existingPages.filter((p) => typeof p === 'string' && p.trim().length > 5);
+
+    const trackedRes = await pool.query('SELECT * FROM public.manga_hub_tracked WHERE manga_id::text = $1 LIMIT 1', [mangaId]);
+    const tracked = trackedRes.rows[0] || null;
+    const sourceUrl = mangaHubSafeUrl(body.sourceUrl || tracked?.source_url || '');
+    const sourceName = tracked?.source_name || (sourceUrl ? mangaHubDetectSourceName(sourceUrl) : 'Источник');
+
+    // 1. Ищем точный URL главы (из тела запроса, кэша ссылок или парсинга карточки тайтла)
+    let chapterUrl = mangaHubSafeUrl(body.chapterUrl || '');
+    if (!chapterUrl) {
+      const linkRes = await pool.query(
+        'SELECT chapter_url FROM public.manga_hub_chapter_links WHERE manga_id::text = $1 AND chapter_number = $2 ORDER BY last_seen_at DESC LIMIT 1',
+        [mangaId, chapterNumber]
+      ).catch(() => ({ rows: [] }));
+      if (linkRes.rows[0]?.chapter_url) {
+        chapterUrl = mangaHubSafeUrl(linkRes.rows[0].chapter_url);
+      }
+    }
+
+    let parsedManga = null;
+    if (!chapterUrl) {
+      if (!sourceUrl) {
+        return res.status(404).json({
+          success: false,
+          error: 'У этого тайтла не сохранена ссылка на сайт-источник (manga_hub_tracked). Укажите URL источника или добавьте тайтл через Manga Hub.',
+        });
+      }
+      const fetched = await mangaHubFetchHtml(sourceUrl);
+      parsedManga = mangaHubExtractMangaFromPage(fetched.html, fetched.url, sourceName);
+      if ((!parsedManga || !parsedManga.chapters || parsedManga.chapters.length === 0) && !fetched.viaBrowserProxy && BROWSER_PROXY_URL) {
+        const proxied = await fetchHtmlViaBrowserProxy(sourceUrl, { scroll: true, priority: 10 }).catch(() => null);
+        if (proxied && proxied.html) {
+          parsedManga = mangaHubExtractMangaFromPage(proxied.html, proxied.url || sourceUrl, sourceName) || parsedManga;
+        }
+      }
+      if (!parsedManga) {
+        return res.status(404).json({ success: false, error: 'Не удалось загрузить страницу тайтла на источнике' });
+      }
+
+      const chaptersByNum = new Map();
+      for (const ch of (parsedManga.chapters || [])) {
+        if (ch && ch.chapterNumber != null && Number.isFinite(Number(ch.chapterNumber))) {
+          const n = Math.floor(Number(ch.chapterNumber));
+          if (n >= 0 && n <= 5000 && !chaptersByNum.has(n)) {
+            chaptersByNum.set(n, { ...ch, chapterNumber: n });
+          }
+        }
+      }
+      const allLinksRes = await pool.query(
+        'SELECT chapter_number, chapter_label, chapter_url FROM public.manga_hub_chapter_links WHERE manga_id::text = $1 AND chapter_number IS NOT NULL',
+        [mangaId]
+      ).catch(() => ({ rows: [] }));
+      for (const lr of allLinksRes.rows) {
+        const ln = Math.floor(Number(lr.chapter_number));
+        if (ln >= 0 && ln <= 5000 && lr.chapter_url && !chaptersByNum.has(ln)) {
+          chaptersByNum.set(ln, { chapter: lr.chapter_label || `Глава ${ln}`, chapterNumber: ln, chapterUrl: lr.chapter_url });
+        }
+      }
+
+      const prevRef = chaptersByNum.get(chapterNumber - 1)?.chapterUrl || chaptersByNum.get(1)?.chapterUrl || null;
+      const foundChap = await mangaHubFindNextSequentialChapter(
+        parsedManga,
+        chaptersByNum,
+        chapterNumber,
+        prevRef,
+        Number(parsedManga.totalChapters || tracked?.known_chapters || 0),
+        mangaId
+      );
+      if (foundChap && foundChap.chapterUrl) {
+        chapterUrl = foundChap.chapterUrl;
+      }
+    }
+
+    if (!chapterUrl) {
+      return res.status(404).json({
+        success: false,
+        error: `Глава ${chapterNumber} не найдена на сайте-источнике (${sourceName}).`,
+      });
+    }
+
+    // 2. Извлекаем актуальные страницы главы с сайта-источника
+    const sourcePages = await mangaHubExtractChapterPageImages(chapterUrl, parsedManga?.cover || mangaRow.cover || '');
+    if (!sourcePages.length) {
+      return res.status(404).json({
+        success: false,
+        error: `На сайте-источнике (${chapterUrl}) не найдено страниц для Главы ${chapterNumber} (возможно, глава закрыта подпиской).`,
+      });
+    }
+
+    // 3. Проверяем корректность текущих страниц в БД
+    const hasBrokenOrExternal = validExistingPages.some((p) => !p.startsWith('/api/proxy-image') && !p.startsWith('/uploads/'));
+    const hasDuplicates = new Set(validExistingPages).size !== validExistingPages.length;
+    const countMismatch = validExistingPages.length !== sourcePages.length;
+    const needsRewrite = forceRewrite || !existingChap || validExistingPages.length <= 2 || countMismatch || hasBrokenOrExternal || hasDuplicates;
+
+    if (!needsRewrite) {
+      return res.json({
+        success: true,
+        status: 'ok',
+        repaired: false,
+        chapterNumber,
+        chapterUrl,
+        oldPagesCount: validExistingPages.length,
+        newPagesCount: validExistingPages.length,
+        sourcePagesCount: sourcePages.length,
+        pages: validExistingPages,
+        message: `Глава ${chapterNumber} проверена: ${validExistingPages.length} стр. совпадают с источником, перезапись не требуется.`,
+      });
+    }
+
+    // 4. Перезаписываем всю главу заново с источника в Telegram и БД
+    const storedPages = await mirrorPagesInParallel(
+      sourcePages,
+      (p) => `${mangaId}_ch${chapterNumber}_fix_p${p + 1}`,
+      chapterUrl,
+      { preferLinkBots: true, pauseMs: 140 }
+    );
+    if (!storedPages.length) {
+      return res.status(500).json({ success: false, error: 'Не удалось перезалить страницы в Telegram' });
+    }
+
+    const cleanTitle = mangaHubCleanChapterTitle(existingChap?.title || `Глава ${chapterNumber}`, chapterNumber);
+    await mangaHubSaveChapterToDbAndSupabase(mangaId, mangaRow.title, chapterNumber, cleanTitle, storedPages, sourceName);
+
+    await pool.query(
+      `INSERT INTO public.manga_hub_chapter_links (manga_id, chapter_key, chapter_label, chapter_number, source_name, source_url, chapter_url, last_seen_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+       ON CONFLICT (manga_id, chapter_key, chapter_url) DO UPDATE SET last_seen_at = NOW()`,
+      [mangaId, `n:${chapterNumber}`, cleanTitle, chapterNumber, sourceName, sourceUrl || chapterUrl, chapterUrl]
+    ).catch(() => {});
+
+    const reasons = [];
+    if (countMismatch) reasons.push(`было ${validExistingPages.length} стр., на источнике ${sourcePages.length}`);
+    if (hasBrokenOrExternal) reasons.push('найдены битые/внешние ссылки');
+    if (hasDuplicates) reasons.push('найдены дубликаты страниц');
+    if (forceRewrite && !reasons.length) reasons.push('принудительная перезапись');
+
+    return res.json({
+      success: true,
+      status: 'repaired',
+      repaired: true,
+      chapterNumber,
+      chapterUrl,
+      oldPagesCount: validExistingPages.length,
+      newPagesCount: storedPages.length,
+      sourcePagesCount: sourcePages.length,
+      pages: storedPages,
+      message: `Глава ${chapterNumber} перезаписана (${reasons.join(', ') || 'исправлена'})! Теперь ${storedPages.length} стр.`,
+    });
+  } catch (err) {
+    console.error('POST /api/manga-hub/verify-chapter:', err);
+    return res.status(500).json({ success: false, error: err.message || 'Ошибка проверки главы' });
+  }
+});
+
 // Маршрут починки битых глав (исправляет названия "Следующая глава →" / "Последняя: глава N" и ставит на перекачку главы с <= 2 стр.)
 app.post('/api/manga-hub/repair-chapters', async (_req, res) => {
   try {
