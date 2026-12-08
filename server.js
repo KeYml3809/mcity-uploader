@@ -6042,6 +6042,25 @@ app.get('/api/manga-hub/avif-check', async (req, res) => {
     ));
     const extractedPages = await mangaHubExtractChapterPageImages(safeUrl, '', { html, finalUrl }, { priority: 10 });
     const extractedAvifPages = extractedPages.filter((u) => /\.avif(?:\?|$)/i.test(String(u || '')));
+    const avifCandidatesFromWebp = extractedPages
+      .filter((u) => /\.webp(?:\?|$)/i.test(String(u || '')))
+      .map((u) => String(u).replace(/\.webp(?=\?|$)/i, '.avif'));
+    const reachableAvifCandidates = [];
+    for (const cand of avifCandidatesFromWebp.slice(0, 5)) {
+      try {
+        const probeRes = await fetchWithTimeout(cand, {
+          method: 'HEAD',
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Referer': finalUrl,
+            'Accept': 'image/avif,image/*,*/*;q=0.8',
+          },
+        }, 6000);
+        if (probeRes.ok && /avif/i.test(String(probeRes.headers.get('content-type') || ''))) {
+          reachableAvifCandidates.push(cand);
+        }
+      } catch (_) {}
+    }
     return res.json({
       success: true,
       url: safeUrl,
@@ -6053,6 +6072,8 @@ app.get('/api/manga-hub/avif-check', async (req, res) => {
       extractedTotalPages: extractedPages.length,
       extractedAvifCount: extractedAvifPages.length,
       extractedAvifSample: extractedAvifPages.slice(0, 10),
+      reachableAvifFromWebpCount: reachableAvifCandidates.length,
+      reachableAvifFromWebpSample: reachableAvifCandidates,
       allExtractedSample: extractedPages.slice(0, 10),
     });
   } catch (err) {
