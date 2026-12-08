@@ -6023,6 +6023,41 @@ app.get('/api/manga-hub/test-sources', async (_req, res) => {
 
 // Диагностика парсера, страниц глав и очереди закачки:
 // /api/manga-hub/debug?url=...&chapterUrl=...
+app.get('/api/manga-hub/avif-check', async (req, res) => {
+  try {
+    const rawUrl = String(req.query.url || 'https://yamiko.me/manga/6/chapter/5485581').trim();
+    const safeUrl = mangaHubSafeUrl(rawUrl) || mangaHubSafeExternalUrl(rawUrl);
+    if (!safeUrl) {
+      return res.status(400).json({ success: false, error: 'Некорректный URL главы' });
+    }
+    const fetched = await mangaHubFetchHtml(safeUrl, safeUrl, { priority: 10, scroll: true });
+    const html = fetched.html || '';
+    const finalUrl = fetched.url || safeUrl;
+    const rawAvifMatches = Array.from(new Set(
+      (html.match(/(?:https?:\/\/|\/)[^"'\s<>\\]+?\.avif(?:\?[^"'\s<>\\]*)?/gi) || [])
+        .map((u) => ymToAbsUrl(finalUrl, u))
+        .filter(Boolean)
+    ));
+    const extractedPages = await mangaHubExtractChapterPageImages(safeUrl, '', { html, finalUrl }, { priority: 10 });
+    const extractedAvifPages = extractedPages.filter((u) => /\.avif(?:\?|$)/i.test(String(u || '')));
+    return res.json({
+      success: true,
+      url: safeUrl,
+      finalUrl,
+      viaBrowserProxy: Boolean(fetched.viaBrowserProxy),
+      htmlLength: html.length,
+      rawAvifCount: rawAvifMatches.length,
+      rawAvifSample: rawAvifMatches.slice(0, 10),
+      extractedTotalPages: extractedPages.length,
+      extractedAvifCount: extractedAvifPages.length,
+      extractedAvifSample: extractedAvifPages.slice(0, 10),
+      allExtractedSample: extractedPages.slice(0, 10),
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message || 'Ошибка точечной AVIF-проверки' });
+  }
+});
+
 app.get('/api/manga-hub/debug', async (req, res) => {
   try {
     await ensureMangaHubTables();
@@ -6100,16 +6135,21 @@ app.get('/api/manga-hub/debug', async (req, res) => {
           }
         });
         const extractedPages = await mangaHubExtractChapterPageImages(testChapterUrl, '', { html: fetched.html, finalUrl: fetched.url });
+        const avifPages = extractedPages.filter((u) => /\.avif(?:\?|$)/i.test(String(u || '')));
+        const hasAvifInRawHtml = /\.avif(?:\?|#|"|'|\\)/i.test(fetched.html || '');
         chapterProbe = {
           requestedUrl: testChapterUrl,
           finalUrl: fetched.url,
           htmlLength: fetched.html.length,
           h1: mangaHubNormalizeText($('h1').first().text()),
           pageTitle: mangaHubNormalizeText($('title').first().text()),
+          hasAvifInRawHtml,
+          avifPagesCount: avifPages.length,
+          avifPagesSample: avifPages.slice(0, 10),
           rawBodyImgsCount: rawBodyImgs.length,
           rawBodyImgsSample: rawBodyImgs.slice(0, 12),
           extractedPagesCount: extractedPages.length,
-          extractedPagesSample: extractedPages.slice(0, 8),
+          extractedPagesSample: extractedPages.slice(0, 10),
           nextLinksSample: nextLinks.slice(0, 10),
         };
       } catch (chProbeErr) {
