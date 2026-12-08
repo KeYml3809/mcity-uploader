@@ -2464,8 +2464,7 @@ async function ymParseChapterImages(chapterUrl, excludeCoverUrl = '') {
       console.warn(`[BrowserProxy Fallback][Auto] ошибка на ${chapterUrl}:`, pxErr.message || pxErr);
     }
   }
-  const upgraded = await yamikoUpgradeWebpPagesToAvif(sorted, finalUrl);
-  return upgraded;
+  return await yamikoUpgradeWebpPagesToAvif(sorted, chapterUrl);
 }
 
 function ymIsBrokenOrExternalCover(coverVal) {
