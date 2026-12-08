@@ -3753,12 +3753,14 @@ async function mangaHubExtractChapterPageImages(chapterUrl, excludeCoverUrl = ''
   }
   let sorted = ymSortChapterPageUrls(ymFilterDominantPagePrefix(images));
 
-  // Если сайт защищён Cloudflare/SPA (прямой запрос упал или найдено <= 2 стр.), автоматически идём через Browser Proxy (приоритет для ботов по ссылкам!)
-  if ((fetchFailed || sorted.length <= 2) && BROWSER_PROXY_URL) {
+  // Если прямой HTML-парсер нашёл мало страниц (<= 2) или запрос упал — пробуем Browser Proxy (Playwright),
+  // а также если в HTML есть .avif-ссылки, но итоговый список меньше 3 — забираем полный список через браузер/прокси
+  const htmlMentionsAvif = /\.avif(?:\?|#|"|'|\\)/i.test(html || '');
+  if ((fetchFailed || sorted.length <= 2 || (htmlMentionsAvif && sorted.length < 3)) && BROWSER_PROXY_URL) {
     try {
-      console.warn(`[BrowserProxy Fallback][LinkBot P=${proxyPriority}] extractChapterPages -> ${chapterUrl} (обычно найдено: ${sorted.length})`);
+      console.warn(`[BrowserProxy Fallback][LinkBot P=${proxyPriority}] extractChapterPages -> ${chapterUrl} (обычно найдено: ${sorted.length}, avifInHtml=${htmlMentionsAvif})`);
       const proxied = await extractChapterPagesViaBrowserProxy(chapterUrl, { priority: proxyPriority });
-      if (proxied && Array.isArray(proxied.pages) && proxied.pages.length > sorted.length) {
+      if (proxied && Array.isArray(proxied.pages) && proxied.pages.length > 0) {
         const filtered = proxied.pages.filter((u) => !shouldSkipUrl(u));
         if (filtered.length > sorted.length) {
           sorted = ymSortChapterPageUrls(ymFilterDominantPagePrefix(filtered));
