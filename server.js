@@ -2464,7 +2464,8 @@ async function ymParseChapterImages(chapterUrl, excludeCoverUrl = '') {
       console.warn(`[BrowserProxy Fallback][Auto] ошибка на ${chapterUrl}:`, pxErr.message || pxErr);
     }
   }
-  return sorted;
+  const upgraded = await yamikoUpgradeWebpPagesToAvif(sorted, finalUrl);
+  return upgraded;
 }
 
 function ymIsBrokenOrExternalCover(coverVal) {
@@ -3654,6 +3655,63 @@ async function mangaHubExpandChapterList(item, options = {}) {
 }
 
 // Извлечение реальных URL страниц главы для mangashi.org, mangahub.ru, yamiko.me
+async function yamikoUpgradeWebpPagesToAvif(pageUrls, refererUrl) {
+  if (!Array.isArray(pageUrls) || pageUrls.length === 0) return Array.isArray(pageUrls) ? pageUrls : [];
+  const webpIndices = [];
+  for (let i = 0; i < pageUrls.length; i++) {
+    if (/yamiko\.me\/api\/media\//i.test(String(pageUrls[i] || '')) && /\.webp(?:\?|$)/i.test(String(pageUrls[i] || ''))) {
+      webpIndices.push(i);
+    }
+  }
+  if (webpIndices.length === 0) return pageUrls;
+
+  // Сначала проверяем первую .webp страницу через HEAD — если AVIF недоступен (как на главах только в WEBP), не тратим лишние запросы
+  const firstIdx = webpIndices[0];
+  const firstAvifCand = String(pageUrls[firstIdx]).replace(/\.webp(?=\?|$)/i, '.avif');
+  try {
+    const firstProbe = await fetchWithTimeout(firstAvifCand, {
+      method: 'HEAD',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': refererUrl || 'https://yamiko.me/',
+        'Accept': 'image/avif,image/*,*/*;q=0.8',
+      },
+    }, 5000);
+    if (!firstProbe.ok || !/avif/i.test(String(firstProbe.headers.get('content-type') || ''))) {
+      return pageUrls;
+    }
+  } catch (_) {
+    return pageUrls;
+  }
+
+  const out = [...pageUrls];
+  out[firstIdx] = firstAvifCand;
+
+  let cursor = 1;
+  const concurrency = Math.min(4, Math.max(1, webpIndices.length - 1));
+  const checkWorker = async () => {
+    while (cursor < webpIndices.length) {
+      const idx = webpIndices[cursor++];
+      const candUrl = String(pageUrls[idx]).replace(/\.webp(?=\?|$)/i, '.avif');
+      try {
+        const pr = await fetchWithTimeout(candUrl, {
+          method: 'HEAD',
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Referer': refererUrl || 'https://yamiko.me/',
+            'Accept': 'image/avif,image/*,*/*;q=0.8',
+          },
+        }, 5000);
+        if (pr.ok && /avif/i.test(String(pr.headers.get('content-type') || ''))) {
+          out[idx] = candUrl;
+        }
+      } catch (_) {}
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, () => checkWorker()));
+  return out;
+}
+
 async function mangaHubExtractChapterPageImages(chapterUrl, excludeCoverUrl = '', prefetched = null, options = {}) {
   const proxyPriority = Number(options.priority ?? 10);
   let html = '';
