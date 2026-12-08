@@ -941,15 +941,19 @@ async function syncMangaAndChapterToSupabaseGateway(mangaRecord, chapterRecord) 
       });
       const patched = patchRes.ok ? await patchRes.json().catch(() => []) : [];
       if (!Array.isArray(patched) || patched.length === 0) {
-        const insRes = await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/chapters`, {
+        const upsertHeaders = {
+          ...jsonHeaders,
+          Prefer: 'resolution=merge-duplicates,return=representation',
+        };
+        const insRes = await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/chapters?on_conflict=manga_id,chapter_number`, {
           method: 'POST',
-          headers: jsonHeaders,
+          headers: upsertHeaders,
           body: JSON.stringify([chapRow]),
         });
         if (!insRes.ok) {
-          await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/chapters`, {
+          await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/chapters?on_conflict=manga_id,chapter_number`, {
             method: 'POST',
-            headers: jsonHeaders,
+            headers: upsertHeaders,
             body: JSON.stringify([{
               manga_id: chapRow.manga_id,
               chapter_number: chapRow.chapter_number,
