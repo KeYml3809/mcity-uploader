@@ -4846,8 +4846,8 @@ async function mangaHubWalkChapterChainToTarget(parsedManga, chaptersByNum, targ
     return addedCount;
   };
 
-  // Делаем до 25 прыжков вперёд от ближайшей известной главы < targetNum
-  const maxHops = 25;
+  // Делаем до 50 прыжков вперёд от ближайшей известной главы < targetNum
+  const maxHops = 50;
   for (let hop = 0; hop < maxHops && !chaptersByNum.has(targetNum); hop++) {
     // Выбираем ближайшую известную главу строго ниже targetNum, которую ещё не посещали
     let bestBelowNum = -1;
@@ -5259,14 +5259,29 @@ async function mangaHubRunSingleDownloadJob(job, assignedBot = null) {
       // Ищем строго главу expectedNum (с подгрузкой нужной страницы пагинации ?page=N)
       const targetChap = await mangaHubFindNextSequentialChapter(parsed, chaptersByNum, expectedNum, prevChapterUrl, remoteTotalChapters, mangaRecord.id);
       if (!targetChap || !targetChap.chapterUrl) {
-        // Если на самом источнике пропущена 1-2 главы (например после 43 сразу идёт 45, и 45 реально есть в списке) — не блокируем всю мангу навсегда!
-        if (chaptersByNum.has(expectedNum + 1) || chaptersByNum.has(expectedNum + 2)) {
-          console.warn(`[MangaHub SkipGap] «${mangaRecord.title}»: Глава ${expectedNum} отсутствует на источнике, но следующая найдена — продолжаем.`);
+        // Ищем ближайшую существующую главу впереди (до +5 номеров), если на источнике разрыв в нумерации
+        let nextAvailableNum = null;
+        for (let offset = 1; offset <= 5; offset++) {
+          if (chaptersByNum.has(expectedNum + offset)) {
+            nextAvailableNum = expectedNum + offset;
+            break;
+          }
+        }
+        if (nextAvailableNum !== null) {
+          console.warn(`[MangaHub SkipGap] «${mangaRecord.title}»: Глава ${expectedNum} отсутствует на источнике, следующая найдена (#${nextAvailableNum}) — продолжаем.`);
           skippedCount++;
+          expectedNum = nextAvailableNum - 1;
           continue;
         }
-        // Жёсткая остановка при большом разрыве (например 1 -> 311): НЕ перепрыгиваем!
+
+        // Проверяем, есть ли вообще главы с номером > expectedNum
+        const hasAnyHigherChapter = Array.from(chaptersByNum.keys()).some((n) => n > expectedNum);
         const sampleFound = Array.from(chaptersByNum.values()).slice(0, 4).map(c => `#${c.chapterNumber}:${c.chapterUrl}`).join(', ');
+        if (!hasAnyHigherChapter) {
+          console.log(`[MangaHub EndOfChapters] «${mangaRecord.title}»: главы после #${expectedNum - 1} на источнике не найдены (заявлено ~${remoteTotalChapters}, найдено=${chaptersByNum.size}). Завершаем текущую порцию.`);
+          break;
+        }
+
         console.warn(`[MangaHub Diag] ${mangaRecord.title} (${job.source_url}): не найдена Глава ${expectedNum}. prevUrl=${prevChapterUrl || 'null'}. Найдено глав=${chaptersByNum.size}. Примеры: ${sampleFound || 'нет'}`);
         stoppedAtMissingNum = expectedNum;
         break;
@@ -5372,7 +5387,7 @@ async function mangaHubRunSingleDownloadJob(job, assignedBot = null) {
     if (!abortedByUser) {
       let note = chapterErrors.length ? chapterErrors.slice(0, 4).join(' | ') : '';
       if (stoppedAtMissingNum && remoteTotalChapters > stoppedAtMissingNum && !note) {
-        note = `Остановлено на главе ${stoppedAtMissingNum} (пропуск глав заблокирован)`;
+        note = `Глава ${stoppedAtMissingNum} не найдена на источнике (всего на источнике ~${remoteTotalChapters}, загружено глав: ${idx.existingNumbers.size})`;
       } else if (downloadedCount >= batchLimit && idx.maxSeq < remoteTotalChapters && !note) {
         note = `Загружена порция ${downloadedCount} гл. (до гл. ${idx.maxSeq}). Следующая порция по расписанию.`;
       }
