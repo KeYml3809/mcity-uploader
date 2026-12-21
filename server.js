@@ -3715,6 +3715,39 @@ async function yamikoUpgradeWebpPagesToAvif(pageUrls, refererUrl) {
   return out;
 }
 
+
+function mangaHubExpandNumericPageSequence(urls) {
+  if (!Array.isArray(urls) || urls.length === 0) return urls || [];
+  const out = [...urls];
+  const seen = new Set(out.map(u => ymStripQuery(u).toLowerCase()));
+  // Detect URLs with explicit page index like ..._1.webp or /1.avif or ?page=1
+  const patterns = [
+    { re: /^(.*?(?:\/|_|-)0*)(\d{1,3})(\.(?:avif|webp|jpe?g|png)(\?[^#]*)?)$/i, pad: true },
+  ];
+  for (const u of urls) {
+    for (const { re } of patterns) {
+      const m = u.match(re);
+      if (!m) continue;
+      const prefix = m[1];
+      const numStr = m[2];
+      const suffix = m[3];
+      const startN = parseInt(numStr, 10);
+      if (startN >= 1 && startN <= 20) {
+        for (let k = 1; k <= 40; k++) {
+          const candNum = numStr.length > 1 ? String(k).padStart(numStr.length, '0') : String(k);
+          const cand = `${prefix}${candNum}${suffix}`;
+          const key = ymStripQuery(cand).toLowerCase();
+          if (!seen.has(key)) {
+            seen.add(key);
+            out.push(cand);
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
 async function mangaHubExtractChapterPageImages(chapterUrl, excludeCoverUrl = '', prefetched = null, options = {}) {
   const proxyPriority = Number(options.priority ?? 10);
   let html = '';
@@ -3817,7 +3850,7 @@ async function mangaHubExtractChapterPageImages(chapterUrl, excludeCoverUrl = ''
   // Если прямой HTML-парсер нашёл мало страниц (<= 2) или запрос упал — пробуем Browser Proxy (Playwright),
   // а также если в HTML есть .avif-ссылки, но итоговый список меньше 3 — забираем полный список через браузер/прокси
   const htmlMentionsAvif = /\.avif(?:\?|#|"|'|\\)/i.test(html || '');
-  if ((fetchFailed || sorted.length <= 2 || (htmlMentionsAvif && sorted.length < 3)) && BROWSER_PROXY_URL) {
+  if ((fetchFailed || sorted.length <= 10 || (htmlMentionsAvif && sorted.length < 14)) && BROWSER_PROXY_URL) {
     try {
       console.warn(`[BrowserProxy Fallback][LinkBot P=${proxyPriority}] extractChapterPages -> ${chapterUrl} (обычно найдено: ${sorted.length}, avifInHtml=${htmlMentionsAvif})`);
       const proxied = await extractChapterPagesViaBrowserProxy(chapterUrl, { priority: proxyPriority });
@@ -8052,6 +8085,41 @@ app.post('/api/manga-hub/verify-chapter', async (req, res) => {
     if (hasDuplicates) reasons.push('найдены дубликаты страниц');
     if (forceRewrite && !reasons.length) reasons.push('принудительная перезапись');
 
+    // Автоматическая догрузка найденных расхождений / недостающих глав в фоне
+    let autoBackfillJobId = null;
+    let missingChaptersQueued = 0;
+    try {
+      const targetSourceUrl = sourceUrl || mangaHubGetMangaPathPrefix(chapterUrl) || chapterUrl;
+      if (targetSourceUrl) {
+        const remoteTotal = Number(parsedManga?.totalChapters || tracked?.known_chapters || 0);
+        const { rows: localChRows } = await pool.query(
+          'SELECT chapter_number, pages FROM public.chapters WHERE manga_id::text = $1',
+          [mangaId]
+        );
+        const localNums = new Set(localChRows.map(r => Math.floor(Number(r.chapter_number || 0))).filter(n => n >= 1));
+        const maxLocal = Math.max(chapterNumber, ...Array.from(localNums), 0);
+        const hasMissingChapters = (remoteTotal > maxLocal) || Array.from({ length: maxLocal }, (_, i) => i + 1).some(n => !localNums.has(n));
+        if (countMismatch || hasMissingChapters) {
+          const enq = await mangaHubEnqueueDownloadJob(
+            {
+              sourceUrl: targetSourceUrl,
+              sourceName,
+              title: mangaRow.title,
+              cover: mangaRow.cover || '',
+              mangaId,
+              priority: 25,
+              autoSync: true,
+            },
+            { isAutoUpdate: false }
+          );
+          autoBackfillJobId = enq?.job?.id || null;
+          if (!enq?.alreadyQueued && remoteTotal > localNums.size) {
+            missingChaptersQueued = Math.max(0, remoteTotal - localNums.size);
+          }
+        }
+      }
+    } catch (_) {}
+
     return res.json({
       success: true,
       status: 'repaired',
@@ -8061,8 +8129,10 @@ app.post('/api/manga-hub/verify-chapter', async (req, res) => {
       oldPagesCount: validExistingPages.length,
       newPagesCount: storedPages.length,
       sourcePagesCount: sourcePages.length,
+      autoBackfillJobId,
+      missingChaptersQueued,
       pages: storedPages,
-      message: `Глава ${chapterNumber} перезаписана (${reasons.join(', ') || 'исправлена'})! Теперь ${storedPages.length} стр.`,
+      message: `Глава ${chapterNumber} перезаписана (${reasons.join(', ') || 'исправлена'})! Теперь ${storedPages.length} стр.${autoBackfillJobId ? ' Запущена авто-догрузка расхождений в фоне.' : ''}`,
     });
   } catch (err) {
     console.error('POST /api/manga-hub/verify-chapter:', err);
